@@ -55,6 +55,7 @@ import {
   PronunciationEvaluation,
   QuizAttempt,
   QuizQuestion,
+  QuizQuestionTypePreference,
   ShortAnswerGrade,
   StudyNote,
   VocabItem,
@@ -73,6 +74,7 @@ import {
   scoreMcqQuestions,
   validateLanguageConversationReply,
   validateListeningExercise,
+  validateMandatoryQuizSetup,
   validateQuizPayload,
   validateShortAnswerGrade,
   validateVocabItems,
@@ -163,9 +165,10 @@ export function LearnSession({
       studyTopic: 'Recursion and Dynamic Programming',
       studyDifficulty: 'Intermediate' as ProficiencyLevel,
       noteFollowUpInput: '',
-      quizTopic: 'Cellular Respiration & ATP',
-      quizDifficulty: 'Intermediate' as ProficiencyLevel,
-      quizCount: '4',
+      quizTopic: '',
+      quizDifficulty: '' as '' | ProficiencyLevel,
+      quizQuestionType: '' as '' | QuizQuestionTypePreference,
+      quizCount: '',
       quizInstructions: '',
       quizTitle: '',
       quizQuestions: [] as QuizQuestion[],
@@ -173,6 +176,14 @@ export function LearnSession({
       shortAnswers: {} as Record<string, string>,
     })
   );
+
+  const hasSavedActiveQuiz =
+    Array.isArray(initialLearnDraft.quizQuestions) &&
+    initialLearnDraft.quizQuestions.length > 0;
+  const hasValidDraftQuestionType =
+    initialLearnDraft.quizQuestionType === 'mcq' ||
+    initialLearnDraft.quizQuestionType === 'short' ||
+    initialLearnDraft.quizQuestionType === 'mixed';
 
   const [subMode, setSubMode] = useState<LearnSubMode>(() =>
     initialLearnDraft.subMode === 'language' || initialLearnDraft.subMode === 'general'
@@ -297,11 +308,22 @@ export function LearnSession({
   const justCreatedLearnRef = useRef(false);
 
   // Quiz State
-  const [quizTopic, setQuizTopic] = useState(() => initialLearnDraft.quizTopic);
-  const [quizDifficulty, setQuizDifficulty] = useState<ProficiencyLevel>(
-    () => initialLearnDraft.quizDifficulty
+  const [quizTopic, setQuizTopic] = useState(() =>
+    hasSavedActiveQuiz || hasValidDraftQuestionType ? initialLearnDraft.quizTopic : ''
   );
-  const [quizCount, setQuizCount] = useState<string>(() => initialLearnDraft.quizCount);
+  const [quizDifficulty, setQuizDifficulty] = useState<'' | ProficiencyLevel>(() =>
+    hasSavedActiveQuiz || hasValidDraftQuestionType
+      ? initialLearnDraft.quizDifficulty
+      : ''
+  );
+  const [quizQuestionType, setQuizQuestionType] = useState<
+    '' | QuizQuestionTypePreference
+  >(() => (hasValidDraftQuestionType ? initialLearnDraft.quizQuestionType : ''));
+  const [quizCount, setQuizCount] = useState<string>(() =>
+    hasSavedActiveQuiz || hasValidDraftQuestionType ? initialLearnDraft.quizCount : ''
+  );
+  const [quizSetupValidationAttempted, setQuizSetupValidationAttempted] = useState(false);
+  const quizSetupCardRef = useRef<HTMLDivElement | null>(null);
   const [quizInstructions, setQuizInstructions] = useState(
     () => initialLearnDraft.quizInstructions
   );
@@ -365,6 +387,7 @@ export function LearnSession({
     noteFollowUpInput,
     quizTopic,
     quizDifficulty,
+    quizQuestionType,
     quizCount,
     quizInstructions,
     quizTitle: !quizSubmitted && quizQuestions.length > 0 ? quizTitle : '',
@@ -1009,6 +1032,8 @@ Include exactly 3 questions with 4 options each.`;
   const runQuizGeneration = async (
     topicValue: string,
     difficultyValue: ProficiencyLevel,
+    questionTypeValue: QuizQuestionTypePreference,
+    requestedCount: number,
     useCurrentFiles = true
   ) => {
     const trimmedTopic = topicValue.trim();
@@ -1016,6 +1041,7 @@ Include exactly 3 questions with 4 options each.`;
     if ((!trimmedTopic && activeFiles.length === 0) || quizLoading) return;
 
     setNotesError(null);
+    setQuizSetupValidationAttempted(false);
     setQuizLoading(true);
     setQuizSubmitted(false);
     setMcqSelections({});
@@ -1025,9 +1051,6 @@ Include exactly 3 questions with 4 options each.`;
     setActiveAttemptId(null);
     setReviewFilter('all');
 
-    const parsedCount = Math.floor(Number(quizCount));
-    const requestedCount =
-      Number.isFinite(parsedCount) && parsedCount >= 1 ? parsedCount : 4;
     const topicLabel =
       trimmedTopic ||
       (activeFiles.length > 0 ? activeFiles.map((f) => f.name).join(', ') : 'Study Quiz');
@@ -1040,15 +1063,23 @@ Include exactly 3 questions with 4 options each.`;
       (f) => f.kind === 'binary' && f.base64 && f.mimeType
     );
 
+    const questionTypeInstruction =
+      questionTypeValue === 'mcq'
+        ? `Generate ONLY multiple-choice ("mcq") questions (all ${requestedCount} questions must have "type": "mcq" and exactly 4 options; include 0 short-answer questions).`
+        : questionTypeValue === 'short'
+          ? `Generate ONLY short-answer ("short") questions (all ${requestedCount} questions must have "type": "short"; include 0 multiple-choice questions).`
+          : `Mix multiple-choice ("mcq", exactly 4 options) and short-answer ("short") questions across the ${requestedCount} questions.`;
+
     const prompt = [
-      `Generate a ${requestedCount}-question ${difficultyValue}-level quiz${
+      `Generate exactly ${requestedCount} ${difficultyValue}-level practice question${requestedCount === 1 ? '' : 's'}${
         trimmedTopic
-          ? ` on "${trimmedTopic}"`
+          ? ` based on the user's topic/instructions: "${trimmedTopic}"`
           : ' based on the uploaded study material'
       } (subject: ${subject}).`,
+      questionTypeInstruction,
       quizInstructions.trim()
-        ? `Additional instructions from the user on how to generate the questions:\n${quizInstructions.trim()}`
-        : 'Mix multiple-choice ("mcq", exactly 4 options) and 1 short-answer ("short") practice question.',
+        ? `Additional notes from the user:\n${quizInstructions.trim()}`
+        : '',
       textAttachments
         ? `Reference material from uploaded file(s):\n${textAttachments}`
         : '',
@@ -1091,7 +1122,11 @@ Include exactly 3 questions with 4 options each.`;
             ? { base64: binaryAttachment.base64, mimeType: binaryAttachment.mimeType }
             : undefined,
         timeoutMs: requestedCount > 15 ? 120000 : 45000,
-        validator: (raw) => validateQuizPayload(raw, topicLabel),
+        validator: (raw) =>
+          validateQuizPayload(raw, topicLabel, {
+            questionType: questionTypeValue,
+            maxCount: requestedCount,
+          }),
         requestKey: 'learn-quiz-gen',
       });
       setQuizTitle(data.title);
@@ -1109,8 +1144,67 @@ Include exactly 3 questions with 4 options each.`;
   };
 
   // General Learning: Quiz Generator & Grader via Firebase AI Logic Hybrid Inference
+  const mandatoryQuizSetup = validateMandatoryQuizSetup({
+    quizCount,
+    quizQuestionType,
+    quizDifficulty,
+  });
+  const completedMandatoryQuizCount = 3 - mandatoryQuizSetup.missingFields.length;
+
   const generateQuiz = () => {
-    void runQuizGeneration(quizTopic, quizDifficulty, true);
+    if (quizLoading) return;
+    const validation = validateMandatoryQuizSetup({
+      quizCount,
+      quizQuestionType,
+      quizDifficulty,
+    });
+    if (!validation.valid || !validation.count || !validation.questionType || !validation.difficulty) {
+      setQuizSetupValidationAttempted(true);
+      setNotesError(validation.errorMessage);
+      if (quizQuestions.length === 0) {
+        quizSetupCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else {
+        setQuizOptionsExpanded(true);
+      }
+      return;
+    }
+
+    if (!quizTopic.trim() && quizFiles.length === 0) {
+      setNotesError(
+        'Enter a topic or additional details in the prompt bar below (or attach a study file) to generate your quiz.'
+      );
+      return;
+    }
+
+    void runQuizGeneration(
+      quizTopic,
+      validation.difficulty,
+      validation.questionType,
+      validation.count,
+      true
+    );
+  };
+
+  const resetToQuizSetup = () => {
+    setNotesError(null);
+    setQuizSetupValidationAttempted(false);
+    setQuizQuestions([]);
+    setQuizTitle('');
+    setQuizMeta(null);
+    setMcqSelections({});
+    setShortAnswers({});
+    setShortGrades({});
+    setQuizSubmitted(false);
+    setQuizScore(0);
+    setDeepExplainMap({});
+    setActiveAttemptId(null);
+    setReviewFilter('all');
+    setQuizCount('');
+    setQuizQuestionType('');
+    setQuizDifficulty('');
+    setQuizTopic('');
+    setQuizInstructions('');
+    setQuizOptionsExpanded(false);
   };
 
   const retrySameQuiz = () => {
@@ -1124,16 +1218,32 @@ Include exactly 3 questions with 4 options each.`;
     setReviewFilter('all');
   };
 
+  const inferQuestionTypeFromQuestions = (
+    questions?: QuizQuestion[]
+  ): QuizQuestionTypePreference => {
+    if (!questions || questions.length === 0) return 'mixed';
+    const hasMcq = questions.some((q) => q.type === 'mcq');
+    const hasShort = questions.some((q) => q.type === 'short');
+    if (hasMcq && !hasShort) return 'mcq';
+    if (hasShort && !hasMcq) return 'short';
+    return 'mixed';
+  };
+
   const reviewQuizAttempt = (att: QuizAttempt, mistakesOnly = false) => {
     if (!att.questions || att.questions.length === 0) {
       setQuizTopic(att.topic);
       setQuizDifficulty(att.difficulty);
-      void runQuizGeneration(att.topic, att.difficulty, false);
+      setQuizQuestionType('mixed');
+      setQuizCount(String(att.totalQuestions || 4));
+      void runQuizGeneration(att.topic, att.difficulty, 'mixed', att.totalQuestions || 4, false);
       return;
     }
     setNotesError(null);
+    setQuizSetupValidationAttempted(false);
     setQuizTitle(att.topic);
     setQuizDifficulty(att.difficulty);
+    setQuizQuestionType(inferQuestionTypeFromQuestions(att.questions));
+    setQuizCount(String(att.questions.length));
     setQuizQuestions(att.questions);
     setMcqSelections(att.mcqSelections || {});
     setShortAnswers(att.shortAnswers || {});
@@ -1150,12 +1260,17 @@ Include exactly 3 questions with 4 options each.`;
     if (!att.questions || att.questions.length === 0) {
       setQuizTopic(att.topic);
       setQuizDifficulty(att.difficulty);
-      void runQuizGeneration(att.topic, att.difficulty, false);
+      setQuizQuestionType('mixed');
+      setQuizCount(String(att.totalQuestions || 4));
+      void runQuizGeneration(att.topic, att.difficulty, 'mixed', att.totalQuestions || 4, false);
       return;
     }
     setNotesError(null);
+    setQuizSetupValidationAttempted(false);
     setQuizTitle(att.topic);
     setQuizDifficulty(att.difficulty);
+    setQuizQuestionType(inferQuestionTypeFromQuestions(att.questions));
+    setQuizCount(String(att.questions.length));
     setQuizQuestions(att.questions);
     setMcqSelections({});
     setShortAnswers({});
@@ -1234,12 +1349,14 @@ Include exactly 3 questions with 4 options each.`;
         4000
       );
 
+      const safeDifficulty: ProficiencyLevel = quizDifficulty || 'Intermediate';
+
       if (user && quizQuestions.length > 0) {
         try {
           const payload: Record<string, unknown> = {
             ownerId: user.uid,
             topic: resolvedTopic,
-            difficulty: quizDifficulty,
+            difficulty: safeDifficulty,
             score,
             totalQuestions: quizQuestions.length,
             summaryText,
@@ -1263,7 +1380,7 @@ Include exactly 3 questions with 4 options each.`;
           id: `guest-quiz-${Date.now()}`,
           ownerId: 'guest',
           topic: resolvedTopic,
-          difficulty: quizDifficulty,
+          difficulty: safeDifficulty,
           score,
           totalQuestions: quizQuestions.length,
           summaryText,
@@ -1288,7 +1405,7 @@ Include exactly 3 questions with 4 options each.`;
     setNotesError(null);
     try {
       const result = await generateHybridText({
-        prompt: `Teach step by step (${quizDifficulty} level, subject: ${subject}):\nQuestion: ${q.prompt}\nCore concept: ${q.explanation}`,
+        prompt: `Teach step by step (${quizDifficulty || 'Intermediate'} level, subject: ${subject}):\nQuestion: ${q.prompt}\nCore concept: ${q.explanation}`,
         mode: inferenceMode,
         systemInstruction:
           'You are Nimo, a patient step-by-step teacher explaining why the answer works.',
@@ -2810,13 +2927,270 @@ Include exactly 3 questions with 4 options each.`;
                 {generalActivity === 'quiz' && (
                   <div className="space-y-5">
                     {quizQuestions.length === 0 ? (
-                      <div className="bg-white dark:bg-[#161C24] border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center space-y-2 text-sm text-slate-500 dark:text-slate-400">
-                        <p className="font-medium text-slate-700 dark:text-slate-200">
-                          Ready to test your knowledge
-                        </p>
-                        <p>
-                          Enter any topic or upload study files in the prompt bar below to generate validated multiple-choice and short-answer practice questions.
-                        </p>
+                      <div
+                        ref={quizSetupCardRef}
+                        className="bg-white dark:bg-[#161C24] border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6 space-y-6"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+                          <div className="space-y-1">
+                            <h2 className="text-lg font-semibold font-display text-slate-900 dark:text-white">
+                              Quiz &amp; Practice Setup
+                            </h2>
+                            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                              Answer these 3 mandatory questions first, then add your topic or extra details in the prompt bar below.
+                            </p>
+                          </div>
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${
+                              mandatoryQuizSetup.valid
+                                ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                : 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {mandatoryQuizSetup.valid ? (
+                              <>
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                3 / 3 Required Complete
+                              </>
+                            ) : (
+                              <>
+                                <AlertCircle className="w-3.5 h-3.5" />
+                                {completedMandatoryQuizCount} / 3 Required Complete
+                              </>
+                            )}
+                          </span>
+                        </div>
+
+                        {/* Mandatory Question 1: Number of Questions */}
+                        <div
+                          className={`p-4 rounded-xl border space-y-3 transition-colors ${
+                            quizSetupValidationAttempted &&
+                            mandatoryQuizSetup.missingFields.includes('count')
+                              ? 'border-red-400 dark:border-red-700 bg-red-50/30 dark:bg-red-950/15'
+                              : 'border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label
+                              htmlFor="quiz-setup-count"
+                              className="text-sm font-medium text-slate-900 dark:text-white"
+                            >
+                              1. How many questions do you want?
+                            </label>
+                            <span
+                              className={`text-[11px] font-medium px-2 py-0.5 rounded ${
+                                mandatoryQuizSetup.count !== null
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                  : quizSetupValidationAttempted
+                                    ? 'bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {mandatoryQuizSetup.count !== null ? 'Selected' : 'Required'}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            {['3', '5', '10', '15', '20'].map((preset) => {
+                              const selected = quizCount.trim() === preset;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() => {
+                                    setQuizCount(preset);
+                                    setNotesError(null);
+                                  }}
+                                  className={`px-3.5 py-2 text-xs sm:text-sm font-medium font-mono tabular-nums rounded-lg border transition-colors ${
+                                    selected
+                                      ? 'border-orange-500 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-amber-300'
+                                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  {preset}
+                                </button>
+                              );
+                            })}
+                            <div className="flex items-center gap-2 ml-auto sm:ml-2">
+                              <input
+                                id="quiz-setup-count"
+                                type="number"
+                                min={1}
+                                max={50}
+                                step={1}
+                                value={quizCount}
+                                onChange={(e) => {
+                                  setQuizCount(e.target.value);
+                                  setNotesError(null);
+                                }}
+                                placeholder="Custom (1–50)"
+                                aria-label="Number of questions (1 to 50)"
+                                className="w-32 px-3 py-2 text-xs sm:text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Mandatory Question 2: Question Type */}
+                        <div
+                          className={`p-4 rounded-xl border space-y-3 transition-colors ${
+                            quizSetupValidationAttempted &&
+                            mandatoryQuizSetup.missingFields.includes('questionType')
+                              ? 'border-red-400 dark:border-red-700 bg-red-50/30 dark:bg-red-950/15'
+                              : 'border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-sm font-medium text-slate-900 dark:text-white">
+                              2. What type of questions do you want?
+                            </span>
+                            <span
+                              className={`text-[11px] font-medium px-2 py-0.5 rounded ${
+                                mandatoryQuizSetup.questionType !== null
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                  : quizSetupValidationAttempted
+                                    ? 'bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {mandatoryQuizSetup.questionType !== null ? 'Selected' : 'Required'}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            {(
+                              [
+                                {
+                                  id: 'mcq',
+                                  title: 'Multiple Choice',
+                                  desc: '4-option questions with instant grading',
+                                },
+                                {
+                                  id: 'short',
+                                  title: 'Short Answer',
+                                  desc: 'Written practice responses graded by AI',
+                                },
+                                {
+                                  id: 'mixed',
+                                  title: 'Mixed',
+                                  desc: 'Combination of multiple-choice & short-answer',
+                                },
+                              ] as const
+                            ).map((opt) => {
+                              const selected = quizQuestionType === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setQuizQuestionType(opt.id);
+                                    setNotesError(null);
+                                  }}
+                                  className={`text-left p-3 rounded-lg border transition-colors space-y-1 ${
+                                    selected
+                                      ? 'border-orange-500 bg-orange-50 dark:bg-orange-950/40 text-orange-900 dark:text-amber-100'
+                                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <div className="text-sm font-medium">{opt.title}</div>
+                                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                                    {opt.desc}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Mandatory Question 3: Difficulty */}
+                        <div
+                          className={`p-4 rounded-xl border space-y-3 transition-colors ${
+                            quizSetupValidationAttempted &&
+                            mandatoryQuizSetup.missingFields.includes('difficulty')
+                              ? 'border-red-400 dark:border-red-700 bg-red-50/30 dark:bg-red-950/15'
+                              : 'border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-sm font-medium text-slate-900 dark:text-white">
+                              3. What difficulty level do you want?
+                            </span>
+                            <span
+                              className={`text-[11px] font-medium px-2 py-0.5 rounded ${
+                                mandatoryQuizSetup.difficulty !== null
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                  : quizSetupValidationAttempted
+                                    ? 'bg-red-100 dark:bg-red-950/50 text-red-700 dark:text-red-300'
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {mandatoryQuizSetup.difficulty !== null ? 'Selected' : 'Required'}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                            {(
+                              [
+                                {
+                                  id: 'Beginner',
+                                  desc: 'Core definitions & foundational recall',
+                                },
+                                {
+                                  id: 'Intermediate',
+                                  desc: 'Applied concepts & multi-step reasoning',
+                                },
+                                {
+                                  id: 'Advanced',
+                                  desc: 'Deep synthesis & challenging edge cases',
+                                },
+                              ] as const
+                            ).map((lvl) => {
+                              const selected = quizDifficulty === lvl.id;
+                              return (
+                                <button
+                                  key={lvl.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setQuizDifficulty(lvl.id);
+                                    setNotesError(null);
+                                  }}
+                                  className={`text-left p-3 rounded-lg border transition-colors space-y-1 ${
+                                    selected
+                                      ? 'border-orange-500 bg-orange-50 dark:bg-orange-950/40 text-orange-900 dark:text-amber-100'
+                                      : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <div className="text-sm font-medium">{lvl.id}</div>
+                                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                                    {lvl.desc}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
+                          {mandatoryQuizSetup.valid ? (
+                            <span>
+                              Setup complete:{' '}
+                              <strong className="text-slate-900 dark:text-white">
+                                {mandatoryQuizSetup.count} questions ·{' '}
+                                {mandatoryQuizSetup.questionType === 'mcq'
+                                  ? 'Multiple Choice'
+                                  : mandatoryQuizSetup.questionType === 'short'
+                                    ? 'Short Answer'
+                                    : 'Mixed'}{' '}
+                                · {mandatoryQuizSetup.difficulty}
+                              </strong>
+                              . Enter your topic, focus areas, or attach study files in the prompt bar below, then click <strong>Generate Quiz</strong>.
+                            </span>
+                          ) : (
+                            <span>
+                              Complete the 3 mandatory selections above, then add your topic or any additional instructions in the prompt bar below.
+                            </span>
+                          )}
+                        </div>
                       </div>
                     ) : (
                       <div className="bg-white dark:bg-[#161C24] border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-6">
@@ -2827,7 +3201,13 @@ Include exactly 3 questions with 4 options each.`;
                             </h2>
                             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                               <span>
-                                {quizDifficulty} · {quizQuestions.length} questions
+                                {quizDifficulty || 'Intermediate'} ·{' '}
+                                {quizQuestionType === 'mcq'
+                                  ? 'Multiple Choice'
+                                  : quizQuestionType === 'short'
+                                    ? 'Short Answer'
+                                    : 'Mixed'}{' '}
+                                · {quizQuestions.length} questions
                               </span>
                               {quizMeta && (
                                 <InferenceBadge
@@ -2839,45 +3219,55 @@ Include exactly 3 questions with 4 options each.`;
                             </div>
                           </div>
 
-                          {quizSubmitted && (
-                            <div className="flex flex-wrap items-center gap-2.5">
-                              <div className="text-sm font-semibold font-mono tabular-nums text-orange-600 dark:text-amber-400">
-                                Score: {quizScore} / {quizQuestions.length}
-                              </div>
-                              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            {quizSubmitted && (
+                              <>
+                                <div className="text-sm font-semibold font-mono tabular-nums text-orange-600 dark:text-amber-400">
+                                  Score: {quizScore} / {quizQuestions.length}
+                                </div>
+                                <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800">
+                                  <button
+                                    type="button"
+                                    onClick={() => setReviewFilter('all')}
+                                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                      reviewFilter === 'all'
+                                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                                        : 'text-slate-600 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    All ({quizQuestions.length})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setReviewFilter('mistakes')}
+                                    className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                      reviewFilter === 'mistakes'
+                                        ? 'bg-white dark:bg-slate-900 text-red-600 dark:text-red-400 shadow-xs'
+                                        : 'text-slate-600 dark:text-slate-300'
+                                    }`}
+                                  >
+                                    Mistakes ({mistakeCount})
+                                  </button>
+                                </div>
                                 <button
                                   type="button"
-                                  onClick={() => setReviewFilter('all')}
-                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                                    reviewFilter === 'all'
-                                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                                      : 'text-slate-600 dark:text-slate-300'
-                                  }`}
+                                  onClick={retrySameQuiz}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
                                 >
-                                  All ({quizQuestions.length})
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  Retry Same Quiz
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setReviewFilter('mistakes')}
-                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                                    reviewFilter === 'mistakes'
-                                      ? 'bg-white dark:bg-slate-900 text-red-600 dark:text-red-400 shadow-xs'
-                                      : 'text-slate-600 dark:text-slate-300'
-                                  }`}
-                                >
-                                  Mistakes ({mistakeCount})
-                                </button>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={retrySameQuiz}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                Retry Same Quiz
-                              </button>
-                            </div>
-                          )}
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={resetToQuizSetup}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              New Quiz Setup
+                            </button>
+                          </div>
                         </div>
 
                         {quizSubmitted && reviewFilter === 'mistakes' && mistakeCount === 0 ? (
@@ -3316,13 +3706,16 @@ Include exactly 3 questions with 4 options each.`;
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
                         <div className="sm:col-span-3">
                           <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            Difficulty
+                            Difficulty *
                           </label>
                           <select
                             value={quizDifficulty}
-                            onChange={(e) => setQuizDifficulty(e.target.value as ProficiencyLevel)}
+                            onChange={(e) =>
+                              setQuizDifficulty(e.target.value as '' | ProficiencyLevel)
+                            }
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
                           >
+                            <option value="">Select difficulty...</option>
                             {LEVELS.map((l) => (
                               <option key={l} value={l}>
                                 {l}
@@ -3330,29 +3723,50 @@ Include exactly 3 questions with 4 options each.`;
                             ))}
                           </select>
                         </div>
+                        <div className="sm:col-span-3">
+                          <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                            Question Type *
+                          </label>
+                          <select
+                            value={quizQuestionType}
+                            onChange={(e) =>
+                              setQuizQuestionType(
+                                e.target.value as '' | QuizQuestionTypePreference
+                              )
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
+                          >
+                            <option value="">Select type...</option>
+                            <option value="mcq">Multiple Choice</option>
+                            <option value="short">Short Answer</option>
+                            <option value="mixed">Mixed</option>
+                          </select>
+                        </div>
                         <div className="sm:col-span-2">
                           <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            Questions
+                            Questions *
                           </label>
                           <input
                             type="number"
                             min={1}
+                            max={50}
                             step={1}
+                            placeholder="1–50"
                             aria-label="Number of quiz questions"
                             value={quizCount}
                             onChange={(e) => setQuizCount(e.target.value)}
                             className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
                           />
                         </div>
-                        <div className="sm:col-span-7">
+                        <div className="sm:col-span-4">
                           <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                            Additional Instructions (Optional)
+                            Extra Notes (Optional)
                           </label>
                           <input
                             type="text"
                             value={quizInstructions}
                             onChange={(e) => setQuizInstructions(e.target.value)}
-                            placeholder="e.g. Make all questions multiple-choice, test edge cases..."
+                            placeholder="e.g. Focus on edge cases..."
                             className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white"
                           />
                         </div>
@@ -3403,8 +3817,8 @@ Include exactly 3 questions with 4 options each.`;
                       onChange={(e) => setQuizTopic(e.target.value)}
                       onSubmit={() => generateQuiz()}
                       maxHeightPx={140}
-                      placeholder="Quiz topic (or leave blank with uploaded files)..."
-                      aria-label="Quiz topic"
+                      placeholder="Add your quiz topic & any additional instructions (or upload study files)..."
+                      aria-label="Quiz topic and additional info"
                       className="w-full bg-transparent px-1 py-1 text-sm leading-relaxed text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none"
                     />
 
@@ -3430,8 +3844,12 @@ Include exactly 3 questions with 4 options each.`;
                           type="button"
                           onClick={() => setQuizOptionsExpanded((v) => !v)}
                           aria-expanded={quizOptionsExpanded}
-                          title="Quiz difficulty, count, and instructions"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                          title="Quiz difficulty, question type, count, and extra instructions"
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-xl border transition-colors whitespace-nowrap shrink-0 ${
+                            mandatoryQuizSetup.valid
+                              ? 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              : 'border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200'
+                          }`}
                         >
                           {quizOptionsExpanded ? (
                             <ChevronDown className="w-3.5 h-3.5" />
@@ -3439,7 +3857,15 @@ Include exactly 3 questions with 4 options each.`;
                             <ChevronUp className="w-3.5 h-3.5" />
                           )}
                           <span>
-                            {quizDifficulty} · {quizCount || '4'}q
+                            {mandatoryQuizSetup.valid
+                              ? `${mandatoryQuizSetup.difficulty} · ${
+                                  mandatoryQuizSetup.questionType === 'mcq'
+                                    ? 'MCQ'
+                                    : mandatoryQuizSetup.questionType === 'short'
+                                      ? 'Short'
+                                      : 'Mixed'
+                                } · ${mandatoryQuizSetup.count}q`
+                              : `Setup Required (${completedMandatoryQuizCount}/3)`}
                           </span>
                         </button>
                       </div>

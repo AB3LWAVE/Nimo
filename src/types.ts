@@ -3,6 +3,7 @@ export type LearnSubMode = 'language' | 'general';
 export type CreateSubMode = 'write' | 'brainstorm' | 'code';
 export type CreateDraftCategory = 'writing' | 'rewrite' | 'brainstorm' | 'plan';
 export type ProficiencyLevel = 'Beginner' | 'Intermediate' | 'Advanced';
+export type QuizQuestionTypePreference = 'mcq' | 'short' | 'mixed';
 
 export type InferenceModePreference =
   | 'prefer_on_device'

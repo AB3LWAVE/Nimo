@@ -2,9 +2,86 @@ import type {
   GeneratedQuiz,
   LanguageConversationReply,
   ListeningExercise,
+  ProficiencyLevel,
   QuizQuestion,
+  QuizQuestionTypePreference,
   ShortAnswerGrade,
 } from '../types';
+
+export interface QuizSetupValidationResult {
+  valid: boolean;
+  count: number | null;
+  questionType: QuizQuestionTypePreference | null;
+  difficulty: ProficiencyLevel | null;
+  missingFields: Array<'count' | 'questionType' | 'difficulty'>;
+  errorMessage: string | null;
+}
+
+export function validateMandatoryQuizSetup(input: {
+  quizCount: string;
+  quizQuestionType: string;
+  quizDifficulty: string;
+}): QuizSetupValidationResult {
+  const missingFields: Array<'count' | 'questionType' | 'difficulty'> = [];
+
+  const trimmedCount = input.quizCount.trim();
+  const parsedCount = Number(trimmedCount);
+  const validCount =
+    trimmedCount.length > 0 &&
+    Number.isInteger(parsedCount) &&
+    parsedCount >= 1 &&
+    parsedCount <= 50
+      ? parsedCount
+      : null;
+  if (validCount === null) {
+    missingFields.push('count');
+  }
+
+  const validType: QuizQuestionTypePreference | null =
+    input.quizQuestionType === 'mcq' ||
+    input.quizQuestionType === 'short' ||
+    input.quizQuestionType === 'mixed'
+      ? input.quizQuestionType
+      : null;
+  if (!validType) {
+    missingFields.push('questionType');
+  }
+
+  const validDifficulty: ProficiencyLevel | null =
+    input.quizDifficulty === 'Beginner' ||
+    input.quizDifficulty === 'Intermediate' ||
+    input.quizDifficulty === 'Advanced'
+      ? input.quizDifficulty
+      : null;
+  if (!validDifficulty) {
+    missingFields.push('difficulty');
+  }
+
+  if (missingFields.length > 0) {
+    const labels = missingFields.map((field) => {
+      if (field === 'count') return 'number of questions (1–50)';
+      if (field === 'questionType') return 'question type';
+      return 'difficulty level';
+    });
+    return {
+      valid: false,
+      count: validCount,
+      questionType: validType,
+      difficulty: validDifficulty,
+      missingFields,
+      errorMessage: `Please complete the mandatory quiz settings first: ${labels.join(', ')}.`,
+    };
+  }
+
+  return {
+    valid: true,
+    count: validCount,
+    questionType: validType,
+    difficulty: validDifficulty,
+    missingFields: [],
+    errorMessage: null,
+  };
+}
 
 export interface VocabLessonItemDraft {
   term: string;
@@ -71,7 +148,14 @@ export function extractAndParseJson<T = unknown>(rawText: string): T {
   throw new Error('Nimo returned malformed JSON. Please retry the generation.');
 }
 
-export function validateQuizPayload(raw: unknown, fallbackTitle: string): GeneratedQuiz {
+export function validateQuizPayload(
+  raw: unknown,
+  fallbackTitle: string,
+  options?: {
+    questionType?: QuizQuestionTypePreference;
+    maxCount?: number;
+  }
+): GeneratedQuiz {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Generated quiz did not match expected object schema.');
   }
@@ -137,12 +221,29 @@ export function validateQuizPayload(raw: unknown, fallbackTitle: string): Genera
     throw new Error('Generated quiz failed validation (missing valid options or answer keys).');
   }
 
+  let filteredQuestions = validQuestions;
+  if (options?.questionType === 'mcq') {
+    const mcqOnly = validQuestions.filter((q) => q.type === 'mcq');
+    if (mcqOnly.length > 0) {
+      filteredQuestions = mcqOnly;
+    }
+  } else if (options?.questionType === 'short') {
+    const shortOnly = validQuestions.filter((q) => q.type === 'short');
+    if (shortOnly.length > 0) {
+      filteredQuestions = shortOnly;
+    }
+  }
+
+  if (typeof options?.maxCount === 'number' && options.maxCount >= 1) {
+    filteredQuestions = filteredQuestions.slice(0, options.maxCount);
+  }
+
   const title =
     typeof obj.title === 'string' && obj.title.trim()
       ? obj.title.trim().slice(0, 140)
       : fallbackTitle.slice(0, 140);
 
-  return { title, questions: validQuestions };
+  return { title, questions: filteredQuestions };
 }
 
 export function validateVocabItems(raw: unknown): VocabLessonItemDraft[] {
