@@ -23,9 +23,10 @@ import {
 } from 'lucide-react';
 import {
   auth,
+  commitFirestoreWrite,
   db,
+  formatFirestoreFailure,
   googleProvider,
-  handleFirestoreError,
   OperationType,
 } from './firebase';
 import {
@@ -124,43 +125,66 @@ export default function App() {
           const safeName = (firebaseUser.displayName || 'Learner').slice(0, 100);
           const safePhoto = (firebaseUser.photoURL || '').slice(0, 500);
           if (!snap.exists()) {
-            await setDoc(userRef, {
-              uid: firebaseUser.uid,
-              displayName: safeName,
-              ...(safePhoto ? { photoURL: safePhoto } : {}),
-              preferredTheme: darkMode ? 'dark' : 'light',
-              targetLanguage: 'Spanish',
-              proficiencyLevel: 'Beginner',
-              updatedAt: serverTimestamp(),
-            });
+            await commitFirestoreWrite(
+              setDoc(userRef, {
+                uid: firebaseUser.uid,
+                displayName: safeName,
+                ...(safePhoto ? { photoURL: safePhoto } : {}),
+                preferredTheme: darkMode ? 'dark' : 'light',
+                targetLanguage: 'Spanish',
+                proficiencyLevel: 'Beginner',
+                updatedAt: serverTimestamp(),
+              }),
+              OperationType.CREATE,
+              `users/${firebaseUser.uid}`,
+              (msg) => setAuthError(msg)
+            );
           } else {
             const existingData = snap.data();
             if (existingData?.preferredTheme === 'dark') {
               setDarkMode(true);
             }
-            await updateDoc(userRef, {
-              displayName: safeName,
-              ...(safePhoto ? { photoURL: safePhoto } : {}),
-              updatedAt: serverTimestamp(),
-            });
+            await commitFirestoreWrite(
+              updateDoc(userRef, {
+                displayName: safeName,
+                ...(safePhoto ? { photoURL: safePhoto } : {}),
+                updatedAt: serverTimestamp(),
+              }),
+              OperationType.UPDATE,
+              `users/${firebaseUser.uid}`,
+              (msg) => setAuthError(msg)
+            );
           }
 
           const privSnap = await getDoc(privateRef);
           const safeEmail = (firebaseUser.email || 'user@example.com').slice(0, 320);
           if (!privSnap.exists()) {
-            await setDoc(privateRef, {
-              uid: firebaseUser.uid,
-              email: safeEmail,
-              updatedAt: serverTimestamp(),
-            });
+            await commitFirestoreWrite(
+              setDoc(privateRef, {
+                uid: firebaseUser.uid,
+                email: safeEmail,
+                updatedAt: serverTimestamp(),
+              }),
+              OperationType.CREATE,
+              `users/${firebaseUser.uid}/private/info`,
+              (msg) => setAuthError(msg)
+            );
           } else {
-            await updateDoc(privateRef, {
-              email: safeEmail,
-              updatedAt: serverTimestamp(),
-            });
+            await commitFirestoreWrite(
+              updateDoc(privateRef, {
+                email: safeEmail,
+                updatedAt: serverTimestamp(),
+              }),
+              OperationType.UPDATE,
+              `users/${firebaseUser.uid}/private/info`,
+              (msg) => setAuthError(msg)
+            );
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
+          const msg = formatFirestoreFailure(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
+          if (typeof navigator === 'undefined' || navigator.onLine) {
+            setAuthError(msg);
+          }
         }
       }
     });
@@ -203,7 +227,6 @@ export default function App() {
   };
 
   const isLocalActive =
-    hybridStatus.online &&
     hybridStatus.deviceModelReady &&
     (inferenceMode === 'prefer_on_device' || inferenceMode === 'only_on_device');
 
@@ -211,31 +234,45 @@ export default function App() {
     hybridStatus.onDeviceAvailability === 'unavailable' ||
     hybridStatus.onDeviceAvailability === 'unsupported';
 
-  const hybridSummaryText = !hybridStatus.online
-    ? inferenceMode === 'only_on_device' && hybridStatus.deviceModelReady
-      ? 'On-Device (Offline)'
-      : 'Offline'
-    : isLocalActive
-      ? 'On-Device AI'
-      : inferenceMode === 'only_on_device'
-        ? hybridStatus.deviceModelReady
-          ? 'On-Device Only'
-          : 'Local Unready'
-        : isLocalUnavailable
-          ? 'Cloud AI (Local Unavailable)'
-          : hybridStatus.onDeviceAvailability === 'downloadable'
-            ? 'Cloud AI (Local Ready)'
-            : hybridStatus.lastInferenceSource === 'ON_DEVICE'
-              ? 'On-Device AI'
-              : 'Cloud AI';
+  const hybridSummaryText = hybridStatus.isDownloading
+    ? `Nano Downloading${typeof hybridStatus.downloadProgress === 'number' ? ` ${hybridStatus.downloadProgress}%` : '...'}`
+    : hybridStatus.isInitializing
+      ? 'Nano Initializing...'
+      : hybridStatus.activeRequests > 0
+        ? isLocalActive
+          ? 'On-Device Active'
+          : 'Cloud Active'
+        : !hybridStatus.online
+          ? isLocalActive
+            ? 'Offline · Nano Ready'
+            : 'Offline · AI Unavailable'
+          : isLocalActive
+            ? 'Online · Nano Ready'
+            : inferenceMode === 'only_on_device'
+              ? isLocalUnavailable
+                ? 'Offline AI Unavailable'
+                : 'Nano Not Initialized'
+              : hybridStatus.onDeviceAvailability === 'downloadable'
+                ? 'Online · Nano Available'
+                : isLocalUnavailable
+                  ? 'Online · Cloud AI'
+                  : hybridStatus.lastInferenceSource === 'ON_DEVICE'
+                    ? 'Online · Nano Ready'
+                    : 'Online · Cloud AI';
 
-  const hybridShortText = !hybridStatus.online
-    ? 'Offline'
-    : isLocalActive
-      ? 'On-Device'
-      : isLocalUnavailable
-        ? 'Cloud AI'
-        : 'Hybrid';
+  const hybridShortText = hybridStatus.isDownloading
+    ? 'Downloading'
+    : hybridStatus.isInitializing
+      ? 'Initializing'
+      : !hybridStatus.online
+        ? isLocalActive
+          ? 'Nano Offline'
+          : 'Offline'
+        : isLocalActive
+          ? 'Nano Ready'
+          : isLocalUnavailable
+            ? 'Cloud AI'
+            : 'Hybrid';
 
   return (
     <ErrorBoundary>

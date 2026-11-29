@@ -1,10 +1,9 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import {
   GoogleGenAI,
   LiveServerMessage,
@@ -64,6 +63,179 @@ function getServerAiV1Beta(): GoogleGenAI {
 }
 
 const PAID_MODELS = new Set(['gemini-4-carbon', 'gemini-4-neon']);
+const ALLOWED_CHAT_MODES = new Set(['fast', 'balanced', 'thinking', 'vision']);
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/ogg',
+  'audio/wav',
+  'audio/aac',
+  'audio/flac',
+]);
+const ALLOWED_LEARN_LANGUAGE_ACTIONS = new Set([
+  'vocab',
+  'listening',
+  'conversation',
+  'pronunciation',
+]);
+const ALLOWED_LEARN_GENERAL_ACTIONS = new Set([
+  'study_notes',
+  'explain_step_by_step',
+  'generate_quiz',
+  'grade_short_answer',
+]);
+const ALLOWED_QUIZ_TYPES = new Set(['mcq', 'short', 'mixed']);
+const ALLOWED_CODING_ACTIONS = new Set([
+  'quick_fix',
+  'explain',
+  'debug_deep',
+  'refactor',
+  'image_to_code',
+  'custom',
+]);
+const VOICE_NAME_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
+
+const MAX_IMAGE_BASE64_CHARS = 8_500_000; // ~6 MB binary
+const MAX_AUDIO_BASE64_CHARS = 14_000_000; // ~10 MB binary
+
+function normalizeBaseMime(mimeType: unknown): string {
+  if (typeof mimeType !== 'string') return '';
+  return mimeType.split(';')[0].trim().toLowerCase();
+}
+
+function isNonEmptyString(val: unknown): val is string {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function validateImageObject(
+  raw: unknown,
+  fieldVariant: 'data' | 'base64'
+): { ok: true; value?: { data: string; mimeType: string } } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== 'object') {
+    return { ok: false, error: 'Image attachment must be an object.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawData = fieldVariant === 'data' ? obj.data : obj.base64;
+  const mimeType = normalizeBaseMime(obj.mimeType);
+  if (!isNonEmptyString(rawData)) {
+    return { ok: false, error: 'Image attachment data is missing.' };
+  }
+  if (rawData.length > MAX_IMAGE_BASE64_CHARS) {
+    return { ok: false, error: 'Image attachment exceeds the 6 MB limit.' };
+  }
+  if (!ALLOWED_IMAGE_MIMES.has(mimeType)) {
+    return {
+      ok: false,
+      error: 'Unsupported image format. Allowed types: PNG, JPEG, WebP, GIF.',
+    };
+  }
+  return { ok: true, value: { data: rawData, mimeType } };
+}
+
+function validateAudioBase64(
+  audioBase64: unknown,
+  mimeType: unknown,
+  required: boolean
+): { ok: true; value?: { data: string; mimeType: string } } | { ok: false; error: string } {
+  if (audioBase64 === undefined || audioBase64 === null || audioBase64 === '') {
+    if (required) {
+      return { ok: false, error: 'Audio data is required for transcription.' };
+    }
+    return { ok: true, value: undefined };
+  }
+  if (typeof audioBase64 !== 'string') {
+    return { ok: false, error: 'Audio payload must be a base64 string.' };
+  }
+  if (audioBase64.length > MAX_AUDIO_BASE64_CHARS) {
+    return { ok: false, error: 'Audio payload exceeds the 10 MB limit.' };
+  }
+  const normalizedMime = normalizeBaseMime(mimeType || 'audio/webm');
+  if (!ALLOWED_AUDIO_MIMES.has(normalizedMime)) {
+    return {
+      ok: false,
+      error: 'Unsupported audio mimeType. Use webm, wav, mp3, ogg, mp4, aac, or flac.',
+    };
+  }
+  return { ok: true, value: { data: audioBase64, mimeType: normalizedMime } };
+}
+
+function sanitizeHistory(
+  rawHistory: unknown,
+  maxItems = 16
+): { ok: true; value: Array<{ role: 'user' | 'assistant'; content: string }> } | { ok: false; error: string } {
+  if (rawHistory === undefined) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(rawHistory)) {
+    return { ok: false, error: 'Conversation history must be an array.' };
+  }
+  const cleaned: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (const item of rawHistory.slice(-maxItems)) {
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: 'Each history turn must be an object.' };
+    }
+    const turn = item as Record<string, unknown>;
+    const role = turn.role === 'assistant' ? 'assistant' : turn.role === 'user' ? 'user' : null;
+    if (!role || typeof turn.content !== 'string') {
+      return { ok: false, error: 'Each history turn requires valid role and string content.' };
+    }
+    cleaned.push({ role, content: turn.content.slice(0, 8000) });
+  }
+  return { ok: true, value: cleaned };
+}
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function createIpRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+
+  return function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
+    if (req.path === '/health') {
+      next();
+      return;
+    }
+
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const timestamps = (hits.get(ip) || []).filter((ts) => ts > cutoff);
+
+    if (timestamps.length >= maxRequests) {
+      const oldest = timestamps[0] ?? now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: 'Too many requests. Please slow down and try again shortly.',
+        retryAfterSeconds,
+      });
+      return;
+    }
+
+    timestamps.push(now);
+    hits.set(ip, timestamps);
+    if (hits.size > 5000) {
+      for (const [key, list] of hits.entries()) {
+        if (list.every((ts) => ts <= cutoff)) {
+          hits.delete(key);
+        }
+      }
+    }
+    next();
+  };
+}
 
 function extractReadableGeminiMessage(rawMessage: string): string {
   const trimmed = rawMessage.trim();
@@ -211,39 +383,83 @@ async function generateWithStandardFallback(
   );
 }
 
-async function startServer() {
+export interface CreateServerAppOptions {
+  skipVite?: boolean;
+  rateLimitMax?: number;
+  rateLimitWindowMs?: number;
+}
+
+export async function createServerApp(options: CreateServerAppOptions = {}) {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Security headers aligned with firebase.json
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    next();
+  });
+
   app.use(express.json({ limit: '15mb' }));
 
-  // Health check
+  const rateLimitMax = options.rateLimitMax ?? 60;
+  const rateLimitWindowMs = options.rateLimitWindowMs ?? 60_000;
+  app.use('/api', createIpRateLimiter(rateLimitMax, rateLimitWindowMs));
+
+  // Health check (exempt from rate limit for platform uptime probes)
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, assistant: 'Nimo' });
+    res.json({
+      ok: true,
+      assistant: 'Nimo',
+      serverAudioConfigured: hasConfiguredServerGeminiKey(),
+    });
   });
 
   // 1. Multi-turn Chat & Image Analysis
   app.post('/api/chat', async (req, res) => {
-    const {
-      history = [],
-      prompt = '',
-      mode = 'balanced',
-      image,
-      fallbackToStandard = false,
-    } = req.body as {
-      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-      prompt: string;
-      mode?: 'fast' | 'balanced' | 'thinking' | 'vision';
-      image?: { data: string; mimeType: string };
-      fallbackToStandard?: boolean;
-    };
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
 
-    if (!prompt.trim() && !image) {
+    const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+    if (prompt.length > 16000) {
+      res.status(400).json({ error: 'Prompt exceeds 16,000 characters.' });
+      return;
+    }
+
+    const mode = typeof body.mode === 'string' ? body.mode : 'balanced';
+    if (!ALLOWED_CHAT_MODES.has(mode)) {
+      res.status(400).json({ error: 'Unsupported chat mode.' });
+      return;
+    }
+
+    const historyRes = sanitizeHistory(body.history, 16);
+    if (!historyRes.ok) {
+      res.status(400).json({ error: historyRes.error });
+      return;
+    }
+
+    const imageRes = validateImageObject(body.image, 'data');
+    if (!imageRes.ok) {
+      res.status(400).json({ error: imageRes.error });
+      return;
+    }
+
+    if (!prompt.trim() && !imageRes.value) {
       res.status(400).json({ error: 'Prompt or image is required.' });
       return;
     }
 
+    const fallbackToStandard = Boolean(body.fallbackToStandard);
+
     let model = 'gemini-4-hydrogen';
     if (!fallbackToStandard) {
-      if (image || mode === 'vision') {
+      if (imageRes.value || mode === 'vision') {
         model = 'gemini-4-neon';
       } else if (mode === 'thinking') {
         model = 'gemini-4-carbon';
@@ -256,14 +472,16 @@ async function startServer() {
       'You are Nimo, a sharp, encouraging AI tutor, language mentor, and software engineering companion. Give clear, accurate, well-structured answers tailored to the user. Use markdown with fenced code blocks where helpful.';
 
     const contents = [
-      ...history.slice(-16).map((m) => ({
+      ...historyRes.value.map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: m.content }],
       })),
       {
         role: 'user',
         parts: [
-          ...(image ? [{ inlineData: { mimeType: image.mimeType, data: image.data } }] : []),
+          ...(imageRes.value
+            ? [{ inlineData: { mimeType: imageRes.value.mimeType, data: imageRes.value.data } }]
+            : []),
           { text: prompt.trim() || 'Analyze this image in detail.' },
         ],
       },
@@ -318,41 +536,65 @@ async function startServer() {
     }
   });
 
-  // 1b. Server Hybrid Fallback (used only when client firebase/ai cloud API is unavailable, e.g. Google-hosted Starter Tier projects)
+  // 1b. Server Hybrid Fallback (used only when client firebase/ai cloud API is unavailable and online)
   app.post('/api/hybrid/fallback', async (req, res) => {
-    const {
-      prompt = '',
-      systemInstruction,
-      history = [],
-      temperature,
-      image,
-      jsonMode = false,
-    } = req.body as {
-      prompt?: string;
-      systemInstruction?: string;
-      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-      temperature?: number;
-      image?: { base64: string; mimeType: string };
-      jsonMode?: boolean;
-    };
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
 
-    const trimmedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
-    if (!trimmedPrompt && !image) {
+    const trimmedPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (trimmedPrompt.length > 16000) {
+      res.status(400).json({ error: 'Prompt exceeds 16,000 characters.' });
+      return;
+    }
+
+    const systemInstruction =
+      typeof body.systemInstruction === 'string'
+        ? body.systemInstruction.trim().slice(0, 4000)
+        : undefined;
+
+    if (
+      body.temperature !== undefined &&
+      (typeof body.temperature !== 'number' ||
+        !Number.isFinite(body.temperature) ||
+        body.temperature < 0 ||
+        body.temperature > 2)
+    ) {
+      res.status(400).json({ error: 'temperature must be a number between 0 and 2.' });
+      return;
+    }
+    const temperature = typeof body.temperature === 'number' ? body.temperature : undefined;
+
+    const historyRes = sanitizeHistory(body.history, 12);
+    if (!historyRes.ok) {
+      res.status(400).json({ error: historyRes.error });
+      return;
+    }
+
+    const imageRes = validateImageObject(body.image, 'base64');
+    if (!imageRes.ok) {
+      res.status(400).json({ error: imageRes.error });
+      return;
+    }
+
+    if (!trimmedPrompt && !imageRes.value) {
       res.status(400).json({ error: 'Prompt or image input is required.' });
       return;
     }
 
-    const safeHistory = Array.isArray(history) ? history.slice(-12) : [];
+    const jsonMode = Boolean(body.jsonMode);
     const contents = [
-      ...safeHistory.map((m) => ({
+      ...historyRes.value.map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(m.content || '').slice(0, 8000) }],
+        parts: [{ text: m.content }],
       })),
       {
         role: 'user',
         parts: [
-          ...(image?.base64 && image?.mimeType
-            ? [{ inlineData: { mimeType: image.mimeType, data: image.base64 } }]
+          ...(imageRes.value
+            ? [{ inlineData: { mimeType: imageRes.value.mimeType, data: imageRes.value.data } }]
             : []),
           { text: trimmedPrompt || 'Analyze this attached image.' },
         ],
@@ -369,7 +611,7 @@ async function startServer() {
       // Gemini 4 models disallow deprecated sampling parameters such as temperature.
       const modelConfig: Record<string, unknown> = {
         ...(systemInstruction ? { systemInstruction } : {}),
-        ...(!model.startsWith('gemini-4-') && typeof temperature === 'number'
+        ...(!model.startsWith('gemini-4-') && temperature !== undefined
           ? { temperature }
           : {}),
         ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
@@ -410,16 +652,20 @@ async function startServer() {
 
   // 2. Audio Transcription (gemini-3.5-transcribe via v1beta)
   app.post('/api/audio/transcribe', async (req, res) => {
-    const { audioBase64, mimeType = 'audio/webm', languageHint } = req.body as {
-      audioBase64: string;
-      mimeType?: string;
-      languageHint?: string;
-    };
-
-    if (!audioBase64) {
-      res.status(400).json({ error: 'Audio data is required for transcription.' });
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
       return;
     }
+
+    const audioRes = validateAudioBase64(body.audioBase64, body.mimeType, true);
+    if (!audioRes.ok || !audioRes.value) {
+      res.status(400).json({ error: !audioRes.ok ? audioRes.error : 'Audio data is required.' });
+      return;
+    }
+
+    const languageHint =
+      typeof body.languageHint === 'string' ? body.languageHint.trim().slice(0, 80) : '';
 
     const candidateModels = ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite'];
     const promptText = languageHint
@@ -437,7 +683,12 @@ async function startServer() {
             model,
             contents: {
               parts: [
-                { inlineData: { mimeType, data: audioBase64 } },
+                {
+                  inlineData: {
+                    mimeType: audioRes.value!.mimeType,
+                    data: audioRes.value!.data,
+                  },
+                },
                 { text: promptText },
               ],
             },
@@ -466,22 +717,38 @@ async function startServer() {
 
   // 3. Text-to-Speech (gemini-3.8-flash-lite-tts / gemini-3.8-flash-tts via v1beta)
   app.post('/api/audio/tts', async (req, res) => {
-    const {
-      text,
-      language = 'English',
-      voiceName = 'Kore',
-      style,
-    } = req.body as {
-      text: string;
-      language?: string;
-      voiceName?: string;
-      style?: string;
-    };
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
 
-    if (!text || !text.trim()) {
+    const text = typeof body.text === 'string' ? body.text : '';
+    if (!text.trim()) {
       res.status(400).json({ error: 'Text is required for speech synthesis.' });
       return;
     }
+    if (text.length > 4000) {
+      res.status(400).json({ error: 'Text exceeds the 4,000-character TTS limit.' });
+      return;
+    }
+
+    const language =
+      typeof body.language === 'string' && body.language.trim()
+        ? body.language.trim().slice(0, 80)
+        : 'English';
+    const voiceName =
+      typeof body.voiceName === 'string' && body.voiceName.trim()
+        ? body.voiceName.trim()
+        : 'Kore';
+    if (!VOICE_NAME_PATTERN.test(voiceName)) {
+      res.status(400).json({ error: 'Invalid voiceName format.' });
+      return;
+    }
+    const style =
+      typeof body.style === 'string' && body.style.trim()
+        ? body.style.trim().slice(0, 300)
+        : undefined;
 
     const ttsModels = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'];
     const cleanText = text.replace(/```[\s\S]*?```/g, 'code snippet').slice(0, 2500);
@@ -550,31 +817,49 @@ async function startServer() {
 
   // 4. Language Learning Actions
   app.post('/api/learn/language', async (req, res) => {
-    const {
-      action,
-      targetLanguage = 'Spanish',
-      level = 'Beginner',
-      topic = 'Everyday Essentials',
-      history = [],
-      userMessage = '',
-      targetPhrase = '',
-      spokenTranscript = '',
-      audioBase64,
-      audioMimeType = 'audio/webm',
-      fallbackToStandard = false,
-    } = req.body as {
-      action: 'vocab' | 'listening' | 'conversation' | 'pronunciation';
-      targetLanguage?: string;
-      level?: string;
-      topic?: string;
-      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-      userMessage?: string;
-      targetPhrase?: string;
-      spokenTranscript?: string;
-      audioBase64?: string;
-      audioMimeType?: string;
-      fallbackToStandard?: boolean;
-    };
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+
+    const action = typeof body.action === 'string' ? body.action : '';
+    if (!ALLOWED_LEARN_LANGUAGE_ACTIONS.has(action)) {
+      res.status(400).json({ error: 'Unsupported language learning action.' });
+      return;
+    }
+
+    const targetLanguage =
+      typeof body.targetLanguage === 'string' && body.targetLanguage.trim()
+        ? body.targetLanguage.trim().slice(0, 60)
+        : 'Spanish';
+    const level =
+      typeof body.level === 'string' && body.level.trim()
+        ? body.level.trim().slice(0, 40)
+        : 'Beginner';
+    const topic =
+      typeof body.topic === 'string' && body.topic.trim()
+        ? body.topic.trim().slice(0, 300)
+        : 'Everyday Essentials';
+    const userMessage =
+      typeof body.userMessage === 'string' ? body.userMessage.trim().slice(0, 4000) : '';
+    const targetPhrase =
+      typeof body.targetPhrase === 'string' ? body.targetPhrase.trim().slice(0, 500) : '';
+    const spokenTranscript =
+      typeof body.spokenTranscript === 'string' ? body.spokenTranscript.trim().slice(0, 2000) : '';
+    const fallbackToStandard = Boolean(body.fallbackToStandard);
+
+    const historyRes = sanitizeHistory(body.history, 8);
+    if (!historyRes.ok) {
+      res.status(400).json({ error: historyRes.error });
+      return;
+    }
+
+    const audioRes = validateAudioBase64(body.audioBase64, body.audioMimeType, false);
+    if (!audioRes.ok) {
+      res.status(400).json({ error: audioRes.error });
+      return;
+    }
 
     try {
       if (action === 'vocab') {
@@ -643,8 +928,11 @@ async function startServer() {
       }
 
       if (action === 'conversation') {
-        const recentHistory = history
-          .slice(-8)
+        if (!userMessage) {
+          res.status(400).json({ error: 'userMessage is required for language conversation.' });
+          return;
+        }
+        const recentHistory = historyRes.value
           .map((m) => `${m.role === 'user' ? 'Learner' : 'Nimo'}: ${m.content}`)
           .join('\n');
 
@@ -677,71 +965,79 @@ async function startServer() {
         return;
       }
 
-      if (action === 'pronunciation') {
-        const candidateModels = fallbackToStandard
-          ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
-          : ['gemini-4-neon'];
-        const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
-        if (audioBase64) {
-          parts.push({ inlineData: { mimeType: audioMimeType, data: audioBase64 } });
-        }
-        parts.push({
-          text: `Evaluate the learner's ${level}-level ${targetLanguage} spoken attempt.\nTarget phrase: "${targetPhrase}"\nTranscribed speech: "${spokenTranscript}"\nProvide: (1) transcriptObserved, (2) accuracyScore from 0 to 100, (3) clear pronunciationFeedback, (4) phoneticGuide for the target phrase, (5) specific corrections array (stress, vowels, consonants, pacing), and (6) an actionable practiceTip.`,
+      if (!targetPhrase) {
+        res.status(400).json({ error: 'targetPhrase is required for pronunciation coaching.' });
+        return;
+      }
+      if (!audioRes.value && !spokenTranscript) {
+        res.status(400).json({
+          error: 'Either audioBase64 or spokenTranscript is required for pronunciation coaching.',
         });
-
-        let lastErr: unknown = null;
-        let lastModel = candidateModels[0];
-        for (const model of candidateModels) {
-          lastModel = model;
-          try {
-            const response = await withRetry(() =>
-              getServerAi().models.generateContent({
-                model,
-                contents: { parts },
-                config: {
-                  systemInstruction:
-                    'You are Nimo, an encouraging phonetics and pronunciation coach. Be specific and honest about what was heard versus the target phrase.',
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      transcriptObserved: { type: Type.STRING },
-                      accuracyScore: { type: Type.INTEGER },
-                      pronunciationFeedback: { type: Type.STRING },
-                      phoneticGuide: { type: Type.STRING },
-                      corrections: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      practiceTip: { type: Type.STRING },
-                    },
-                    required: [
-                      'transcriptObserved',
-                      'accuracyScore',
-                      'pronunciationFeedback',
-                      'phoneticGuide',
-                      'corrections',
-                      'practiceTip',
-                    ],
-                  },
-                },
-              })
-            );
-            res.json({ ...JSON.parse(response.text || '{}'), modelUsed: model });
-            return;
-          } catch (err) {
-            lastErr = err;
-            if (candidateModels.length > 1 && isFallbackCandidateError(err)) {
-              continue;
-            }
-            const formatted = formatGeminiError(err, model);
-            res.status(formatted.status).json(formatted);
-            return;
-          }
-        }
-        const formatted = formatGeminiError(lastErr, lastModel);
-        res.status(formatted.status).json(formatted);
         return;
       }
 
-      res.status(400).json({ error: 'Unsupported language learning action.' });
+      const candidateModels = fallbackToStandard
+        ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
+        : ['gemini-4-neon'];
+      const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+      if (audioRes.value) {
+        parts.push({
+          inlineData: { mimeType: audioRes.value.mimeType, data: audioRes.value.data },
+        });
+      }
+      parts.push({
+        text: `Evaluate the learner's ${level}-level ${targetLanguage} spoken attempt.\nTarget phrase: "${targetPhrase}"\nTranscribed speech: "${spokenTranscript}"\nProvide: (1) transcriptObserved, (2) accuracyScore from 0 to 100, (3) clear pronunciationFeedback, (4) phoneticGuide for the target phrase, (5) specific corrections array (stress, vowels, consonants, pacing), and (6) an actionable practiceTip.`,
+      });
+
+      let lastErr: unknown = null;
+      let lastModel = candidateModels[0];
+      for (const model of candidateModels) {
+        lastModel = model;
+        try {
+          const response = await withRetry(() =>
+            getServerAi().models.generateContent({
+              model,
+              contents: { parts },
+              config: {
+                systemInstruction:
+                  'You are Nimo, an encouraging phonetics and pronunciation coach. Be specific and honest about what was heard versus the target phrase.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    transcriptObserved: { type: Type.STRING },
+                    accuracyScore: { type: Type.INTEGER },
+                    pronunciationFeedback: { type: Type.STRING },
+                    phoneticGuide: { type: Type.STRING },
+                    corrections: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    practiceTip: { type: Type.STRING },
+                  },
+                  required: [
+                    'transcriptObserved',
+                    'accuracyScore',
+                    'pronunciationFeedback',
+                    'phoneticGuide',
+                    'corrections',
+                    'practiceTip',
+                  ],
+                },
+              },
+            })
+          );
+          res.json({ ...JSON.parse(response.text || '{}'), modelUsed: model });
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (candidateModels.length > 1 && isFallbackCandidateError(err)) {
+            continue;
+          }
+          const formatted = formatGeminiError(err, model);
+          res.status(formatted.status).json(formatted);
+          return;
+        }
+      }
+      const formatted = formatGeminiError(lastErr, lastModel);
+      res.status(formatted.status).json(formatted);
     } catch (err) {
       const formatted = formatGeminiError(err, 'gemini-4-hydrogen');
       res.status(formatted.status).json(formatted);
@@ -750,31 +1046,49 @@ async function startServer() {
 
   // 5. General Learning & Quiz Studio
   app.post('/api/learn/general', async (req, res) => {
-    const {
-      action,
-      subject = 'General Science',
-      topic = '',
-      difficulty = 'Intermediate',
-      questionCount = 5,
-      questionPrompt = '',
-      userAnswer = '',
-      sampleAnswer = '',
-      deepMode = false,
-      fallbackToStandard = false,
-    } = req.body as {
-      action: 'study_notes' | 'explain_step_by_step' | 'generate_quiz' | 'grade_short_answer';
-      subject?: string;
-      topic?: string;
-      difficulty?: string;
-      questionCount?: number;
-      questionPrompt?: string;
-      userAnswer?: string;
-      sampleAnswer?: string;
-      deepMode?: boolean;
-      fallbackToStandard?: boolean;
-    };
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+
+    const action = typeof body.action === 'string' ? body.action : '';
+    if (!ALLOWED_LEARN_GENERAL_ACTIONS.has(action)) {
+      res.status(400).json({ error: 'Unsupported general learning action.' });
+      return;
+    }
+
+    const subject =
+      typeof body.subject === 'string' && body.subject.trim()
+        ? body.subject.trim().slice(0, 120)
+        : 'General Science';
+    const topic = typeof body.topic === 'string' ? body.topic.trim().slice(0, 1000) : '';
+    const difficulty =
+      typeof body.difficulty === 'string' && body.difficulty.trim()
+        ? body.difficulty.trim().slice(0, 40)
+        : 'Intermediate';
+    const rawCount = Number(body.questionCount);
+    const questionCount = Number.isFinite(rawCount)
+      ? Math.min(Math.max(Math.trunc(rawCount), 1), 50)
+      : 5;
+    const questionType =
+      typeof body.questionType === 'string' && ALLOWED_QUIZ_TYPES.has(body.questionType)
+        ? (body.questionType as 'mcq' | 'short' | 'mixed')
+        : 'mixed';
+    const questionPrompt =
+      typeof body.questionPrompt === 'string' ? body.questionPrompt.trim().slice(0, 2000) : '';
+    const userAnswer =
+      typeof body.userAnswer === 'string' ? body.userAnswer.trim().slice(0, 2000) : '';
+    const sampleAnswer =
+      typeof body.sampleAnswer === 'string' ? body.sampleAnswer.trim().slice(0, 2000) : '';
+    const deepMode = Boolean(body.deepMode);
+    const fallbackToStandard = Boolean(body.fallbackToStandard);
 
     if (action === 'study_notes') {
+      if (!topic) {
+        res.status(400).json({ error: 'Topic is required to generate study notes.' });
+        return;
+      }
       const models =
         deepMode && !fallbackToStandard
           ? ['gemini-4-carbon']
@@ -803,6 +1117,10 @@ async function startServer() {
     }
 
     if (action === 'explain_step_by_step') {
+      if (!topic) {
+        res.status(400).json({ error: 'Topic or problem is required for step-by-step teaching.' });
+        return;
+      }
       const models = fallbackToStandard
         ? ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']
         : ['gemini-4-carbon'];
@@ -830,12 +1148,33 @@ async function startServer() {
     }
 
     if (action === 'generate_quiz') {
-      const safeCount = Math.min(Math.max(Number(questionCount) || 5, 2), 10);
+      if (
+        body.questionCount !== undefined &&
+        (!Number.isInteger(Number(body.questionCount)) ||
+          Number(body.questionCount) < 1 ||
+          Number(body.questionCount) > 50)
+      ) {
+        res.status(400).json({ error: 'questionCount must be an integer between 1 and 50.' });
+        return;
+      }
+      if (body.questionType !== undefined && !ALLOWED_QUIZ_TYPES.has(String(body.questionType))) {
+        res.status(400).json({ error: 'questionType must be one of: mcq, short, mixed.' });
+        return;
+      }
+
+      const typeInstruction =
+        questionType === 'mcq'
+          ? 'Use ONLY multiple-choice ("mcq", 4 options, valid 0-based correctIndex).'
+          : questionType === 'short'
+            ? 'Use ONLY short-answer ("short", with concise sampleAnswer).'
+            : 'Mix multiple-choice ("mcq", 4 options) and short-answer ("short") practice questions.';
+      const quizTopicLabel = topic || `${subject} fundamentals`;
+
       try {
         const { response, modelUsed } = await generateWithStandardFallback(
           ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
           () => ({
-            contents: `Generate a ${safeCount}-question ${difficulty}-level quiz on "${topic}" (subject: ${subject}). Mix multiple-choice ("mcq", 4 options) and 1-2 short-answer ("short") practice questions. Provide clear step-by-step explanations for each question.`,
+            contents: `Generate a ${questionCount}-question ${difficulty}-level quiz on "${quizTopicLabel}" (subject: ${subject}). ${typeInstruction} Provide clear step-by-step explanations for each question.`,
             config: {
               systemInstruction: 'You are Nimo, an educational assessment designer.',
               responseMimeType: 'application/json',
@@ -874,61 +1213,78 @@ async function startServer() {
       return;
     }
 
-    if (action === 'grade_short_answer') {
-      const model = 'gemini-3.1-flash-lite';
-      try {
-        const response = await withRetry(() =>
-          getServerAi().models.generateContent({
-            model,
-            contents: `Question: ${questionPrompt}\nReference answer: ${sampleAnswer}\nStudent answer: ${userAnswer}\nGrade whether the student answer demonstrates understanding. Return JSON.`,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  isCorrect: { type: Type.BOOLEAN },
-                  feedback: { type: Type.STRING },
-                },
-                required: ['isCorrect', 'feedback'],
-              },
-            },
-          })
-        );
-        res.json({ ...JSON.parse(response.text || '{}'), modelUsed: model });
-      } catch (err) {
-        const formatted = formatGeminiError(err, model);
-        res.status(formatted.status).json(formatted);
-      }
+    if (!questionPrompt || !userAnswer) {
+      res.status(400).json({
+        error: 'questionPrompt and userAnswer are required for short-answer grading.',
+      });
       return;
     }
 
-    res.status(400).json({ error: 'Unsupported general learning action.' });
+    const model = 'gemini-3.1-flash-lite';
+    try {
+      const response = await withRetry(() =>
+        getServerAi().models.generateContent({
+          model,
+          contents: `Question: ${questionPrompt}\nReference answer: ${sampleAnswer}\nStudent answer: ${userAnswer}\nGrade whether the student answer demonstrates understanding. Return JSON.`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                isCorrect: { type: Type.BOOLEAN },
+                feedback: { type: Type.STRING },
+              },
+              required: ['isCorrect', 'feedback'],
+            },
+          },
+        })
+      );
+      res.json({ ...JSON.parse(response.text || '{}'), modelUsed: model });
+    } catch (err) {
+      const formatted = formatGeminiError(err, model);
+      res.status(formatted.status).json(formatted);
+    }
   });
 
   // 6. Coding Session Assistant
   app.post('/api/coding/assist', async (req, res) => {
-    const {
-      action = 'explain',
-      language = 'javascript',
-      code = '',
-      prompt = '',
-      runtimeOutput = '',
-      image,
-      fallbackToStandard = false,
-    } = req.body as {
-      action: 'quick_fix' | 'explain' | 'debug_deep' | 'refactor' | 'image_to_code' | 'custom';
-      language?: string;
-      code?: string;
-      prompt?: string;
-      runtimeOutput?: string;
-      image?: { data: string; mimeType: string };
-      fallbackToStandard?: boolean;
-    };
+    const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+
+    const action = typeof body.action === 'string' ? body.action : 'explain';
+    if (!ALLOWED_CODING_ACTIONS.has(action)) {
+      res.status(400).json({ error: 'Unsupported coding assistant action.' });
+      return;
+    }
+
+    const language =
+      typeof body.language === 'string' && body.language.trim()
+        ? body.language.trim().slice(0, 40)
+        : 'javascript';
+    const code = typeof body.code === 'string' ? body.code.slice(0, 50000) : '';
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 8000) : '';
+    const runtimeOutput =
+      typeof body.runtimeOutput === 'string' ? body.runtimeOutput.slice(0, 8000) : '';
+    const fallbackToStandard = Boolean(body.fallbackToStandard);
+
+    const imageRes = validateImageObject(body.image, 'data');
+    if (!imageRes.ok) {
+      res.status(400).json({ error: imageRes.error });
+      return;
+    }
+
+    if (!code.trim() && !prompt && !imageRes.value) {
+      res.status(400).json({ error: 'Code, prompt, or image attachment is required.' });
+      return;
+    }
 
     let candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
     if (!fallbackToStandard) {
-      if (image || action === 'image_to_code') {
+      if (imageRes.value || action === 'image_to_code') {
         candidateModels = ['gemini-4-neon'];
       } else if (action === 'debug_deep') {
         candidateModels = ['gemini-4-carbon'];
@@ -965,7 +1321,9 @@ async function startServer() {
         return {
           contents: {
             parts: [
-              ...(image ? [{ inlineData: { mimeType: image.mimeType, data: image.data } }] : []),
+              ...(imageRes.value
+                ? [{ inlineData: { mimeType: imageRes.value.mimeType, data: imageRes.value.data } }]
+                : []),
               { text: textContent },
             ],
           },
@@ -984,15 +1342,70 @@ async function startServer() {
     }
   });
 
+  // Catch-all JSON 404 for unknown /api routes before Vite/SPA fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // JSON parser / entity-too-large errors for API routes
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 400;
+      const message =
+        err instanceof SyntaxError
+          ? 'Malformed JSON request body.'
+          : err instanceof Error
+            ? err.message
+            : 'Invalid request.';
+      res.status(status).json({ error: message });
+      return;
+    }
+    next(err);
+  });
+
   // HTTP server + WebSocket bridge for Gemini Live API (gemini-3.8-live via v1beta)
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws/live' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws/live',
+    maxPayload: 256 * 1024,
+  });
+
+  const MAX_GLOBAL_WS_CLIENTS = 50;
+  const MAX_WS_PER_IP = 5;
+  const wsCountsByIp = new Map<string, number>();
 
   wss.on('connection', async (clientWs: WebSocket, req) => {
+    const forwarded = req.headers['x-forwarded-for'];
+    const rawIp = Array.isArray(forwarded)
+      ? forwarded[0]
+      : typeof forwarded === 'string'
+        ? forwarded.split(',')[0].trim()
+        : req.socket.remoteAddress || 'unknown';
+    const ip = rawIp || 'unknown';
+
+    const currentIpCount = wsCountsByIp.get(ip) || 0;
+    if (wss.clients.size > MAX_GLOBAL_WS_CLIENTS || currentIpCount >= MAX_WS_PER_IP) {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(
+          JSON.stringify({
+            error: 'Too many concurrent Live Voice sessions. Please close an active session and retry.',
+          })
+        );
+        clientWs.close(1013, 'Capacity limit');
+      }
+      return;
+    }
+    wsCountsByIp.set(ip, currentIpCount + 1);
+
     const url = new URL(req.url || '/ws/live', 'http://localhost');
-    const mode = url.searchParams.get('mode') || 'chat';
-    const targetLanguage = url.searchParams.get('language') || 'Spanish';
-    const level = url.searchParams.get('level') || 'Beginner';
+    const rawMode = (url.searchParams.get('mode') || 'chat').trim();
+    const mode = rawMode === 'language' ? 'language' : 'chat';
+    const targetLanguage = (url.searchParams.get('language') || 'Spanish').trim().slice(0, 60);
+    const level = (url.searchParams.get('level') || 'Beginner').trim().slice(0, 40);
 
     const systemInstruction =
       mode === 'language'
@@ -1000,9 +1413,66 @@ async function startServer() {
         : 'You are Nimo, a friendly, concise real-time voice AI assistant. Answer clearly and naturally.';
 
     let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let clientClosed = false;
+    let isAlive = true;
+
+    const cleanupConnection = () => {
+      if (clientClosed) return;
+      clientClosed = true;
+      clearInterval(pingInterval);
+      const count = wsCountsByIp.get(ip) || 0;
+      if (count <= 1) {
+        wsCountsByIp.delete(ip);
+      } else {
+        wsCountsByIp.set(ip, count - 1);
+      }
+      try {
+        liveSession?.close();
+      } catch {
+        // Ignore close errors
+      }
+      liveSession = null;
+    };
+
+    const pingInterval = setInterval(() => {
+      if (clientWs.readyState !== WebSocket.OPEN) {
+        cleanupConnection();
+        return;
+      }
+      if (!isAlive) {
+        clientWs.terminate();
+        cleanupConnection();
+        return;
+      }
+      isAlive = false;
+      clientWs.ping();
+    }, 25_000);
+
+    clientWs.on('pong', () => {
+      isAlive = true;
+    });
+
+    // Register close/message listeners BEFORE async connect to avoid orphaned upstream sessions
+    clientWs.on('close', cleanupConnection);
+
+    clientWs.on('message', (raw) => {
+      if (!liveSession || clientClosed) return;
+      try {
+        const parsed = JSON.parse(raw.toString()) as { audio?: string; text?: string };
+        if (typeof parsed.audio === 'string' && parsed.audio.length > 0 && parsed.audio.length <= 200_000) {
+          liveSession.sendRealtimeInput({
+            audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } else if (typeof parsed.text === 'string' && parsed.text.trim()) {
+          liveSession.sendRealtimeInput({ text: parsed.text.trim().slice(0, 4000) });
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
 
     try {
-      liveSession = await getServerAiV1Beta().live.connect({
+      const connectedSession = await getServerAiV1Beta().live.connect({
         model: 'gemini-3.8-live',
         config: {
           responseModalities: [Modality.AUDIO],
@@ -1015,12 +1485,12 @@ async function startServer() {
         },
         callbacks: {
           onopen: () => {
-            if (clientWs.readyState === WebSocket.OPEN) {
+            if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
               clientWs.send(JSON.stringify({ ready: true }));
             }
           },
           onmessage: (message: LiveServerMessage) => {
-            if (clientWs.readyState !== WebSocket.OPEN) return;
+            if (clientClosed || clientWs.readyState !== WebSocket.OPEN) return;
             const content = message.serverContent;
             if (content?.inputTranscription?.text) {
               clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
@@ -1041,68 +1511,51 @@ async function startServer() {
             }
           },
           onerror: (err: unknown) => {
-            if (clientWs.readyState === WebSocket.OPEN) {
-              const errObj = err as { message?: string; error?: { message?: string } } | null;
-              const detail =
-                err instanceof Error
-                  ? err.message
-                  : errObj?.message || errObj?.error?.message || 'Live session error occurred.';
-              clientWs.send(JSON.stringify({ error: detail }));
+            if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
+              const formatted = formatGeminiError(err, 'gemini-3.8-live');
+              clientWs.send(JSON.stringify({ error: formatted.message }));
             }
           },
           onclose: (event: unknown) => {
             const ev = event as { code?: number; reason?: string } | null;
-            if (clientWs.readyState === WebSocket.OPEN) {
+            if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
               if (ev?.reason) {
                 clientWs.send(JSON.stringify({ error: ev.reason }));
               }
               clientWs.close();
             }
+            cleanupConnection();
           },
         },
       });
+
+      if (clientClosed) {
+        try {
+          connectedSession.close();
+        } catch {
+          // Ignore close errors
+        }
+        return;
+      }
+      liveSession = connectedSession;
     } catch (err) {
-      if (clientWs.readyState === WebSocket.OPEN) {
+      if (!clientClosed && clientWs.readyState === WebSocket.OPEN) {
         const formatted = formatGeminiError(err, 'gemini-3.8-live');
         clientWs.send(JSON.stringify({ error: formatted.message }));
         clientWs.close();
       }
-      return;
+      cleanupConnection();
     }
-
-    clientWs.on('message', (raw) => {
-      if (!liveSession) return;
-      try {
-        const parsed = JSON.parse(raw.toString()) as { audio?: string; text?: string };
-        if (parsed.audio) {
-          liveSession.sendRealtimeInput({
-            audio: { data: parsed.audio, mimeType: 'audio/pcm;rate=16000' },
-          });
-        } else if (parsed.text) {
-          liveSession.sendRealtimeInput({ text: parsed.text });
-        }
-      } catch {
-        // Ignore malformed client frames
-      }
-    });
-
-    clientWs.on('close', () => {
-      try {
-        liveSession?.close();
-      } catch {
-        // Ignore close errors
-      }
-      liveSession = null;
-    });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !options.skipVite) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!options.skipVite) {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -1110,7 +1563,33 @@ async function startServer() {
     });
   }
 
+  return { app, server, wss };
+}
+
+export async function startServer() {
+  const { server, wss } = await createServerApp();
   const port = Number(process.env.PORT) || 3000;
+
+  const shutdown = (signal: string) => {
+    console.log(`[Nimo] Received ${signal}; shutting down cleanly...`);
+    wss.clients.forEach((client) => {
+      try {
+        client.close(1001, 'Server shutting down');
+      } catch {
+        // Ignore
+      }
+    });
+    wss.close(() => {
+      server.close(() => {
+        process.exit(0);
+      });
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+
   server.listen(port, '0.0.0.0', () => {
     if (!hasConfiguredServerGeminiKey()) {
       console.warn(
@@ -1121,7 +1600,15 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Nimo server:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === __filename;
+
+if (isDirectExecution) {
+  startServer().catch((err) => {
+    console.error('Failed to start Nimo server:', err);
+    process.exit(1);
+  });
+}

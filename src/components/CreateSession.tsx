@@ -30,12 +30,22 @@ import {
   Save,
   Send,
   Sparkles,
+  Square,
   Trash2,
   Wrench,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { generateHybridText } from '../services/hybridAi';
+import {
+  commitFirestoreWrite,
+  db,
+  formatFirestoreFailure,
+  OperationType,
+} from '../firebase';
+import {
+  cancelHybridRequest,
+  generateHybridText,
+  isCancelledError,
+} from '../services/hybridAi';
 import {
   CodeSnippet,
   CreateDraft,
@@ -312,7 +322,7 @@ export function CreateSession({
       },
       (err) => {
         setCreateLoadedFlags((prev) => ({ ...prev, snippets: true }));
-        handleFirestoreError(err, OperationType.LIST, 'codeSnippets');
+        setMentorError(formatFirestoreFailure(err, OperationType.LIST, 'codeSnippets'));
       }
     );
 
@@ -327,7 +337,7 @@ export function CreateSession({
       },
       (err) => {
         setCreateLoadedFlags((prev) => ({ ...prev, drafts: true }));
-        handleFirestoreError(err, OperationType.LIST, 'createDrafts');
+        setDraftError(formatFirestoreFailure(err, OperationType.LIST, 'createDrafts'));
       }
     );
 
@@ -446,7 +456,9 @@ export function CreateSession({
       setDraftModel(result.modelUsed);
       setDraftLatency(result.latencyMs);
     } catch (err) {
-      setDraftError(err instanceof Error ? err.message : 'Unable to generate draft.');
+      if (!isCancelledError(err)) {
+        setDraftError(err instanceof Error ? err.message : 'Unable to generate draft.');
+      }
     } finally {
       setDraftLoading(false);
     }
@@ -477,7 +489,9 @@ export function CreateSession({
       setDraftModel(result.modelUsed);
       setDraftLatency(result.latencyMs);
     } catch (err) {
-      setDraftError(err instanceof Error ? err.message : 'Unable to generate plan.');
+      if (!isCancelledError(err)) {
+        setDraftError(err instanceof Error ? err.message : 'Unable to generate plan.');
+      }
     } finally {
       setDraftLoading(false);
     }
@@ -493,49 +507,68 @@ export function CreateSession({
       return;
     }
     setDraftSaveMsg(null);
+    setDraftError(null);
     const safeTitle = (draftTitle.trim() || 'Untitled Draft').slice(0, 160);
     const safeContent = draftContent.slice(0, 30000);
 
     try {
+      let offlineQueued = false;
       if (activeDraftId) {
-        await updateDoc(doc(db, 'createDrafts', activeDraftId), {
-          category: draftCategory,
-          title: safeTitle,
-          content: safeContent,
-          ...(draftSource ? { inferenceSource: draftSource } : {}),
-          updatedAt: serverTimestamp(),
-        });
+        const res = await commitFirestoreWrite(
+          updateDoc(doc(db, 'createDrafts', activeDraftId), {
+            category: draftCategory,
+            title: safeTitle,
+            content: safeContent,
+            ...(draftSource ? { inferenceSource: draftSource } : {}),
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.UPDATE,
+          `createDrafts/${activeDraftId}`,
+          (msg) => setDraftError(msg)
+        );
+        offlineQueued = res.offlineQueued;
       } else {
         const ref = doc(collection(db, 'createDrafts'));
         justCreatedCreateRef.current = true;
-        await setDoc(ref, {
-          ownerId: user.uid,
-          category: draftCategory,
-          title: safeTitle,
-          content: safeContent,
-          ...(draftSource ? { inferenceSource: draftSource } : {}),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const res = await commitFirestoreWrite(
+          setDoc(ref, {
+            ownerId: user.uid,
+            category: draftCategory,
+            title: safeTitle,
+            content: safeContent,
+            ...(draftSource ? { inferenceSource: draftSource } : {}),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.CREATE,
+          `createDrafts/${ref.id}`,
+          (msg) => setDraftError(msg)
+        );
+        offlineQueued = res.offlineQueued;
         setActiveDraftId(ref.id);
       }
-      setDraftSaveMsg('Saved');
-      setTimeout(() => setDraftSaveMsg(null), 2000);
+      setDraftSaveMsg(offlineQueued ? 'Saved offline' : 'Saved');
+      setTimeout(() => setDraftSaveMsg(null), 2500);
     } catch (err) {
       justCreatedCreateRef.current = false;
-      handleFirestoreError(err, OperationType.WRITE, 'createDrafts');
+      setDraftError(formatFirestoreFailure(err, OperationType.WRITE, 'createDrafts'));
     }
   };
 
   const handleDeleteDraft = async (id: string) => {
     if (!user) return;
     try {
-      await deleteDoc(doc(db, 'createDrafts', id));
+      await commitFirestoreWrite(
+        deleteDoc(doc(db, 'createDrafts', id)),
+        OperationType.DELETE,
+        `createDrafts/${id}`,
+        (msg) => setDraftError(msg)
+      );
       if (activeDraftId === id) {
         setActiveDraftId(null);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `createDrafts/${id}`);
+      setDraftError(formatFirestoreFailure(err, OperationType.DELETE, `createDrafts/${id}`));
     }
   };
 
@@ -609,33 +642,46 @@ export function CreateSession({
     const safeOutput = output.slice(0, 10000);
 
     try {
+      let offlineQueued = false;
       if (activeSnippetId) {
-        await updateDoc(doc(db, 'codeSnippets', activeSnippetId), {
-          title: safeTitle,
-          language: safeLang,
-          code: safeCode,
-          lastOutput: safeOutput,
-          updatedAt: serverTimestamp(),
-        });
+        const res = await commitFirestoreWrite(
+          updateDoc(doc(db, 'codeSnippets', activeSnippetId), {
+            title: safeTitle,
+            language: safeLang,
+            code: safeCode,
+            lastOutput: safeOutput,
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.UPDATE,
+          `codeSnippets/${activeSnippetId}`,
+          (msg) => setMentorError(msg)
+        );
+        offlineQueued = res.offlineQueued;
       } else {
         const ref = doc(collection(db, 'codeSnippets'));
         justCreatedCreateRef.current = true;
-        await setDoc(ref, {
-          ownerId: user.uid,
-          title: safeTitle,
-          language: safeLang,
-          code: safeCode,
-          lastOutput: safeOutput,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const res = await commitFirestoreWrite(
+          setDoc(ref, {
+            ownerId: user.uid,
+            title: safeTitle,
+            language: safeLang,
+            code: safeCode,
+            lastOutput: safeOutput,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+          OperationType.CREATE,
+          `codeSnippets/${ref.id}`,
+          (msg) => setMentorError(msg)
+        );
+        offlineQueued = res.offlineQueued;
         setActiveSnippetId(ref.id);
       }
-      setSaveCodeNotice('Saved');
-      setTimeout(() => setSaveCodeNotice(null), 2000);
+      setSaveCodeNotice(offlineQueued ? 'Saved offline' : 'Saved');
+      setTimeout(() => setSaveCodeNotice(null), 2500);
     } catch (err) {
       justCreatedCreateRef.current = false;
-      handleFirestoreError(err, OperationType.WRITE, 'codeSnippets');
+      setMentorError(formatFirestoreFailure(err, OperationType.WRITE, 'codeSnippets'));
     } finally {
       setSavingCode(false);
     }
@@ -654,12 +700,17 @@ export function CreateSession({
   const handleDeleteSnippet = async (id: string) => {
     if (!user) return;
     try {
-      await deleteDoc(doc(db, 'codeSnippets', id));
+      await commitFirestoreWrite(
+        deleteDoc(doc(db, 'codeSnippets', id)),
+        OperationType.DELETE,
+        `codeSnippets/${id}`,
+        (msg) => setMentorError(msg)
+      );
       if (activeSnippetId === id) {
         handleNewSnippet();
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `codeSnippets/${id}`);
+      setMentorError(formatFirestoreFailure(err, OperationType.DELETE, `codeSnippets/${id}`));
     }
   };
 
@@ -701,7 +752,9 @@ export function CreateSession({
       setMentorLatency(result.latencyMs);
       if (action === 'custom' || action === 'image_to_code') setMentorPrompt('');
     } catch (err) {
-      setMentorError(err instanceof Error ? err.message : 'Coding mentor request failed.');
+      if (!isCancelledError(err)) {
+        setMentorError(err instanceof Error ? err.message : 'Coding mentor request failed.');
+      }
     } finally {
       setMentorLoading(false);
     }
@@ -760,7 +813,7 @@ export function CreateSession({
           <div className="flex items-center gap-2">
             <History className="w-4 h-4 text-orange-600 dark:text-amber-400" />
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-              Chat History
+              Create History
             </span>
           </div>
           <div className="flex items-center gap-1">
@@ -1445,9 +1498,19 @@ export function CreateSession({
                       )}
 
                       {mentorLoading ? (
-                        <div className="flex items-center gap-2 text-sm text-slate-500 py-8 justify-center">
-                          <Loader2 className="w-4 h-4 animate-spin text-orange-600 dark:text-amber-400" />
-                          <span>Analyzing code via Hybrid Inference...</span>
+                        <div className="flex flex-col items-center gap-3 text-sm text-slate-500 py-8 justify-center">
+                          <div className="flex items-center gap-2">
+                            <Loader2 className="w-4 h-4 animate-spin text-orange-600 dark:text-amber-400" />
+                            <span>Analyzing code via Hybrid Inference...</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => cancelHybridRequest('create-code-mentor')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            <Square className="w-3 h-3" />
+                            Cancel
+                          </button>
                         </div>
                       ) : mentorReply ? (
                         <div className="space-y-3">
@@ -1561,18 +1624,25 @@ export function CreateSession({
                     <span className="hidden sm:inline text-[11px] text-slate-400 dark:text-slate-500 select-none">
                       Enter to run · Shift+Enter newline
                     </span>
-                    <button
-                      type="submit"
-                      disabled={draftLoading || (!draftPrompt.trim() && !draftContent.trim())}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                    >
-                      {draftLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
+                    {draftLoading ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelHybridRequest('create-write')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={!draftPrompt.trim() && !draftContent.trim()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
                         <Sparkles className="w-3.5 h-3.5" />
-                      )}
-                      <span className="capitalize">{primaryWriteLabel}</span>
-                    </button>
+                        <span className="capitalize">{primaryWriteLabel}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </form>
@@ -1610,18 +1680,25 @@ export function CreateSession({
                     <span className="hidden sm:inline text-[11px] text-slate-400 dark:text-slate-500 select-none">
                       Enter to run · Shift+Enter newline
                     </span>
-                    <button
-                      type="submit"
-                      disabled={draftLoading || !planTopic.trim()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                    >
-                      {draftLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
+                    {draftLoading ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelHybridRequest('create-brainstorm')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={!planTopic.trim()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
                         <Lightbulb className="w-3.5 h-3.5" />
-                      )}
-                      {planType === 'brainstorm' ? 'Brainstorm Ideas' : 'Build Execution Plan'}
-                    </button>
+                        {planType === 'brainstorm' ? 'Brainstorm Ideas' : 'Build Execution Plan'}
+                      </button>
+                    )}
                   </div>
                 </div>
               </form>
@@ -1695,18 +1772,25 @@ export function CreateSession({
                     <span className="hidden sm:inline text-[11px] text-slate-400 dark:text-slate-500 select-none">
                       Enter to ask · Shift+Enter newline
                     </span>
-                    <button
-                      type="submit"
-                      disabled={mentorLoading || (!mentorPrompt.trim() && !attachedImage)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                    >
-                      {mentorLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
+                    {mentorLoading ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelHybridRequest('create-code-mentor')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={!mentorPrompt.trim() && !attachedImage}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
                         <Send className="w-3.5 h-3.5" />
-                      )}
-                      <span>Ask</span>
-                    </button>
+                        <span>Ask</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               </form>

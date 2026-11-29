@@ -11,23 +11,30 @@ export interface AppCheckDevSetupState {
   assignedBeforeSdkInit: boolean;
 }
 
-const IS_DEV_MODE = import.meta.env ? Boolean(import.meta.env.DEV) : false;
+const IS_DEV_MODE =
+  typeof window !== 'undefined' &&
+  Boolean(
+    import.meta.env.DEV &&
+      !import.meta.env.PROD &&
+      import.meta.env.MODE === 'development'
+  );
+
 const RUNTIME_MODE =
-  import.meta.env && typeof import.meta.env.MODE === 'string'
+  typeof window !== 'undefined' && typeof import.meta.env.MODE === 'string'
     ? import.meta.env.MODE
-    : IS_DEV_MODE
-      ? 'development'
-      : 'production';
+    : 'production';
 
 let debugModeActive = false;
 let tokenMode: AppCheckDevSetupState['tokenMode'] = 'disabled';
 let assignedBeforeSdkInit = false;
 
 if (typeof window !== 'undefined') {
-  if (IS_DEV_MODE) {
-    const rawEnvDebugToken = String(
-      (import.meta.env ? import.meta.env.VITE_APPCHECK_DEBUG_TOKEN : '') ?? ''
-    )
+  if (
+    import.meta.env.DEV &&
+    !import.meta.env.PROD &&
+    import.meta.env.MODE === 'development'
+  ) {
+    const rawEnvDebugToken = String(import.meta.env.VITE_APPCHECK_DEBUG_TOKEN ?? '')
       .trim()
       .replace(/^["']|["']$/g, '')
       .trim();
@@ -43,7 +50,7 @@ if (typeof window !== 'undefined') {
     assignedBeforeSdkInit = true;
 
     console.info(
-      `[Nimo] App Check pre-init setup: DEV=${IS_DEV_MODE}, MODE="${RUNTIME_MODE}", debugMode=true (${
+      `[Nimo] App Check pre-init setup: DEV=true, MODE="${RUNTIME_MODE}", debugMode=true (${
         tokenMode === 'auto-generated'
           ? 'self.FIREBASE_APPCHECK_DEBUG_TOKEN = true'
           : 'VITE_APPCHECK_DEBUG_TOKEN configured'

@@ -30,6 +30,7 @@ export function LiveVoiceModal({
 }: LiveVoiceModalProps) {
   const [status, setStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const [errorMsg, setErrorMsg] = useState('');
+  const [coldStartHint, setColdStartHint] = useState(false);
   const [muted, setMuted] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [lines, setLines] = useState<TranscriptLine[]>([]);
@@ -79,6 +80,7 @@ export function LiveVoiceModal({
     }
     nextStartTimeRef.current = 0;
     setMicLevel(0);
+    setColdStartHint(false);
     setStatus('idle');
   };
 
@@ -89,7 +91,26 @@ export function LiveVoiceModal({
     }
 
     let cancelled = false;
+    let coldStartHintTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearColdStartHint = () => {
+      if (coldStartHintTimer) {
+        clearTimeout(coldStartHintTimer);
+        coldStartHintTimer = null;
+      }
+      if (!cancelled) {
+        setColdStartHint(false);
+      }
+    };
+
     const startLive = async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setStatus('error');
+        setErrorMsg(
+          'Live Voice requires an active internet connection. Reconnect to use real-time audio, or use text Chat / Learn in On-Device mode offline.'
+        );
+        return;
+      }
+
       const support = checkAudioSupport();
       if (!support.micSupported || !support.audioContextSupported) {
         setStatus('error');
@@ -99,12 +120,19 @@ export function LiveVoiceModal({
 
       setStatus('connecting');
       setErrorMsg('');
+      setColdStartHint(false);
       setLines([]);
+      coldStartHintTimer = setTimeout(() => {
+        if (!cancelled) {
+          setColdStartHint(true);
+        }
+      }, 4000);
 
       let stream: MediaStream;
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch (err) {
+        clearColdStartHint();
         if (!cancelled) {
           setStatus('error');
           setErrorMsg(mapMicrophoneError(err));
@@ -113,6 +141,7 @@ export function LiveVoiceModal({
       }
 
       if (cancelled) {
+        clearColdStartHint();
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
@@ -171,9 +200,12 @@ export function LiveVoiceModal({
           };
 
           if (msg.ready) {
+            clearColdStartHint();
+            setErrorMsg('');
             setStatus('connected');
           }
           if (msg.error) {
+            clearColdStartHint();
             setStatus('error');
             setErrorMsg(msg.error);
           }
@@ -224,6 +256,7 @@ export function LiveVoiceModal({
       };
 
       ws.onerror = () => {
+        clearColdStartHint();
         if (!cancelled) {
           setStatus('error');
           setErrorMsg('WebSocket connection to live voice service failed.');
@@ -231,6 +264,7 @@ export function LiveVoiceModal({
       };
 
       ws.onclose = () => {
+        clearColdStartHint();
         if (!cancelled) {
           setStatus((curr) => (curr === 'error' ? 'error' : 'idle'));
         }
@@ -241,6 +275,10 @@ export function LiveVoiceModal({
 
     return () => {
       cancelled = true;
+      if (coldStartHintTimer) {
+        clearTimeout(coldStartHintTimer);
+        coldStartHintTimer = null;
+      }
       stopSession();
     };
   }, [open, mode, language, level]);
@@ -305,6 +343,15 @@ export function LiveVoiceModal({
             <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {status === 'connecting' && coldStartHint && (
+            <div className="flex items-start gap-2.5 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Establishing WebSocket audio session (hosted servers waking from idle sleep may take ~30–50s)...
+              </span>
             </div>
           )}
 

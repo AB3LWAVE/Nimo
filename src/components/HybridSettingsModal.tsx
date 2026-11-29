@@ -1,20 +1,32 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
+  Clock,
   Cloud,
   Cpu,
   Download,
+  Loader2,
+  Play,
   RefreshCw,
   ShieldCheck,
+  Square,
   Wifi,
   WifiOff,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
+  cancelHybridRequest,
   initializeOnDeviceModel,
   refreshHybridCapabilities,
+  runOfflineSelfTest,
 } from '../services/hybridAi';
-import type { HybridRuntimeStatus, InferenceModePreference } from '../types';
+import type {
+  HybridRuntimeStatus,
+  InferenceModePreference,
+  OfflineSelfTestResult,
+} from '../types';
 
 interface HybridSettingsModalProps {
   open: boolean;
@@ -39,19 +51,19 @@ const MODE_OPTIONS: Array<{
     id: 'only_on_device',
     label: 'On-Device Only',
     summary:
-      'Strictly local Chrome on-device inference. Never sends prompts to the cloud; errors if local model is unready.',
+      'Strictly local Chrome on-device inference. Never sends prompts to the cloud; works offline once Nano is ready.',
   },
   {
     id: 'prefer_in_cloud',
     label: 'Prefer Cloud',
     summary:
-      'Uses Firebase AI Logic Cloud model first, falling back to on-device when available if cloud fails.',
+      'Uses Firebase AI Logic Cloud model first without unnecessary Nano initialization, falling back to on-device if ready.',
   },
   {
     id: 'only_in_cloud',
     label: 'Cloud Only',
     summary:
-      'Strictly routes inference through Firebase AI Logic Cloud backend (best for multimodal image analysis or long contexts).',
+      'Strictly routes inference through Firebase AI Logic Cloud backend (best for multimodal images or long contexts).',
   },
 ];
 
@@ -63,6 +75,10 @@ export function HybridSettingsModal({
   onModeChange,
 }: HybridSettingsModalProps) {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [offlineTestRunning, setOfflineTestRunning] = useState(false);
+  const [offlineTestResult, setOfflineTestResult] = useState<OfflineSelfTestResult | null>(
+    null
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -76,20 +92,53 @@ export function HybridSettingsModal({
 
   if (!open) return null;
 
-  const availabilityLabel: Record<HybridRuntimeStatus['onDeviceAvailability'], string> = {
-    available: 'Ready (Gemini Nano loaded on device)',
-    downloadable: 'Downloadable (Click Initialize below)',
-    downloading: 'Downloading on-device model...',
-    unavailable: 'Unavailable on this device / browser flags',
-    unsupported: 'Browser lacks built-in LanguageModel API',
-  };
+  const nanoStatusLabel = status.isDownloading
+    ? `Gemini Nano downloading (${status.downloadProgress ?? 0}%)`
+    : status.isInitializing
+      ? 'Gemini Nano initializing...'
+      : status.deviceModelReady
+        ? 'Gemini Nano ready (on-device)'
+        : status.onDeviceAvailability === 'downloadable'
+          ? 'Gemini Nano available (not yet downloaded)'
+          : status.onDeviceAvailability === 'downloading'
+            ? 'Gemini Nano downloading in browser...'
+            : status.onDeviceAvailability === 'unavailable'
+              ? 'Offline inference unavailable on this device'
+              : 'Offline inference unsupported (lacks Chrome Prompt API)';
 
   const appCheckLabel: Record<HybridRuntimeStatus['appCheckStatus'], string> = {
     'active-recaptcha-v3': 'Active (reCAPTCHA v3)',
     'active-recaptcha-enterprise': 'Active (reCAPTCHA Enterprise)',
-    'unconfigured-site-key': 'Not configured (optional; set VITE_RECAPTCHA_SITE_KEY or VITE_RECAPTCHA_ENTERPRISE_KEY)',
+    'unconfigured-site-key':
+      'Not configured (optional; set VITE_RECAPTCHA_SITE_KEY or VITE_RECAPTCHA_ENTERPRISE_KEY)',
     error: 'Initialization error (check console)',
   };
+
+  const handleRunOfflineTest = async () => {
+    setOfflineTestRunning(true);
+    try {
+      const res = await runOfflineSelfTest();
+      setOfflineTestResult(res);
+    } finally {
+      setOfflineTestRunning(false);
+    }
+  };
+
+  const executionStatusText =
+    status.activeRequests > 0
+      ? status.deviceModelReady &&
+        (mode === 'only_on_device' || mode === 'prefer_on_device')
+        ? 'On-device inference active'
+        : 'Cloud inference active'
+      : status.lastInferenceSource === 'ON_DEVICE'
+        ? `Last run: ON_DEVICE · ${status.lastModelUsed ?? 'gemini-nano'}${
+            typeof status.lastLatencyMs === 'number' ? ` · ${status.lastLatencyMs} ms` : ''
+          }`
+        : status.lastInferenceSource === 'IN_CLOUD'
+          ? `Last run: IN_CLOUD · ${status.lastModelUsed ?? status.cloudModel}${
+              typeof status.lastLatencyMs === 'number' ? ` · ${status.lastLatencyMs} ms` : ''
+            }`
+          : 'No inference run yet';
 
   return (
     <div
@@ -102,7 +151,7 @@ export function HybridSettingsModal({
       }}
     >
       <div className="w-full max-w-2xl bg-white dark:bg-[#161C24] border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <div>
             <h2
               id="hybrid-settings-title"
@@ -111,7 +160,7 @@ export function HybridSettingsModal({
               Firebase AI Logic Hybrid Runtime
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Control on-device vs cloud execution, inspect App Check, and download the local Chrome model.
+              Control on-device vs cloud execution, inspect App Check, and verify offline Gemini Nano inference.
             </p>
           </div>
           <button
@@ -131,10 +180,10 @@ export function HybridSettingsModal({
             <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 space-y-1">
               <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
                 <Cpu className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>On-Device Capability</span>
+                <span>Gemini Nano Status</span>
               </div>
               <p className="text-sm font-medium text-slate-900 dark:text-white">
-                {availabilityLabel[status.onDeviceAvailability]}
+                {nanoStatusLabel}
               </p>
             </div>
 
@@ -158,7 +207,11 @@ export function HybridSettingsModal({
                 <span>Network Status</span>
               </div>
               <p className="text-sm font-medium text-slate-900 dark:text-white">
-                {status.online ? 'Online' : 'Offline — Cloud inference unavailable'}
+                {status.online
+                  ? 'Online'
+                  : status.deviceModelReady
+                    ? 'Offline — Local Gemini Nano Ready'
+                    : 'Offline — Cloud & Local AI Unavailable'}
               </p>
             </div>
 
@@ -177,17 +230,61 @@ export function HybridSettingsModal({
               )}
             </div>
 
-            <div className="sm:col-span-2 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Last Inference Source
-              </span>
-              <span className="text-xs font-mono font-medium text-slate-900 dark:text-white">
-                {status.lastInferenceSource
-                  ? `${status.lastInferenceSource} · ${status.lastModelUsed ?? status.cloudModel}${
-                      typeof status.lastLatencyMs === 'number' ? ` · ${status.lastLatencyMs} ms` : ''
-                    }`
-                  : 'No inference run yet (ready: Prefer On-Device -> Cloud fallback)'}
-              </span>
+            <div className="sm:col-span-2 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  SDK Execution Source
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono font-medium text-slate-900 dark:text-white">
+                    {executionStatusText}
+                  </span>
+                  {status.activeRequests > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => cancelHybridRequest()}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40"
+                    >
+                      <Square className="w-3 h-3" />
+                      Cancel
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-700/70 text-[11px]">
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                    <Clock className="w-3 h-3" />
+                    Model Init
+                  </span>
+                  <span className="font-mono font-medium text-slate-900 dark:text-white">
+                    {typeof status.initDurationMs === 'number'
+                      ? `${status.initDurationMs} ms`
+                      : '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Ready Time</span>
+                  <div className="font-mono font-medium text-slate-900 dark:text-white">
+                    {typeof status.readyDurationMs === 'number'
+                      ? `${status.readyDurationMs} ms`
+                      : '—'}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Nano Cold Start</span>
+                  <div className="font-mono font-medium text-slate-900 dark:text-white">
+                    {typeof status.coldStartMs === 'number' ? `${status.coldStartMs} ms` : '—'}
+                  </div>
+                </div>
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Nano Warm Start</span>
+                  <div className="font-mono font-medium text-slate-900 dark:text-white">
+                    {typeof status.warmStartMs === 'number' ? `${status.warmStartMs} ms` : '—'}
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -199,7 +296,7 @@ export function HybridSettingsModal({
                   On-Device Model Preparation
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Chrome Prompt API requires a button click to initialize or download Gemini Nano (~1.5 GB one-time browser download).
+                  Chrome Prompt API requires an explicit button click to initialize or download Gemini Nano (~1.5 GB one-time browser download).
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -214,19 +311,23 @@ export function HybridSettingsModal({
                 <button
                   type="button"
                   onClick={() => void initializeOnDeviceModel()}
-                  disabled={status.isDownloading || !status.browserSupported}
+                  disabled={status.isDownloading || status.isInitializing || !status.browserSupported}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white whitespace-nowrap"
                 >
-                  {status.deviceModelReady ? (
+                  {status.isInitializing || status.isDownloading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : status.deviceModelReady ? (
                     <CheckCircle2 className="w-3.5 h-3.5" />
                   ) : (
                     <Download className="w-3.5 h-3.5" />
                   )}
                   {status.isDownloading
                     ? `Downloading ${status.downloadProgress ?? 0}%`
-                    : status.deviceModelReady
-                      ? 'On-Device Ready'
-                      : 'Initialize On-Device Model'}
+                    : status.isInitializing
+                      ? 'Initializing...'
+                      : status.deviceModelReady
+                        ? 'On-Device Ready'
+                        : 'Initialize On-Device Model'}
                 </button>
               </div>
             </div>
@@ -281,16 +382,95 @@ export function HybridSettingsModal({
             </div>
           </div>
 
+          {/* Actionable 7-Step Offline Verification Test */}
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Offline Verification Procedure (7 Steps)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  1) Initialize model online, 2) Wait for ready, 3) Disconnect internet, 4–7) Send a fresh uncached prompt in On-Device Only mode and verify SDK source is ON_DEVICE.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRunOfflineTest()}
+                disabled={offlineTestRunning}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
+              >
+                {offlineTestRunning ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 text-orange-600 dark:text-amber-400" />
+                )}
+                Run Offline Verification Test
+              </button>
+            </div>
+
+            {offlineTestResult && (
+              <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span
+                    className={`font-semibold ${
+                      offlineTestResult.passed
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : offlineTestResult.unsupportedReason
+                          ? 'text-amber-700 dark:text-amber-300'
+                          : 'text-red-600 dark:text-red-400'
+                    }`}
+                  >
+                    {offlineTestResult.passed
+                      ? `PASSED · SDK Source: ${offlineTestResult.sdkInferenceSource} · ${offlineTestResult.promptLatencyMs} ms · Cloud Fallback: False`
+                      : offlineTestResult.unsupportedReason
+                        ? `HARDWARE / BROWSER UNSUPPORTED: ${offlineTestResult.unsupportedReason}`
+                        : 'INCOMPLETE / FAILED — See step details below'}
+                  </span>
+                </div>
+
+                <ol className="space-y-1.5 text-xs">
+                  {offlineTestResult.steps.map((s) => (
+                    <li
+                      key={s.step}
+                      className="flex items-start gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800"
+                    >
+                      {s.status === 'pass' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      ) : s.status === 'blocked' ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <span className="font-medium text-slate-800 dark:text-slate-200">
+                          Step {s.step}: {s.label}
+                        </span>
+                        <p className="text-slate-600 dark:text-slate-400 mt-0.5">{s.detail}</p>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+
+                {offlineTestResult.responsePreview && (
+                  <div className="p-2.5 rounded-lg bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-xs text-slate-700 dark:text-slate-200">
+                    <span className="font-semibold">Response Preview: </span>
+                    {offlineTestResult.responsePreview}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* Honest Architecture Disclosure */}
           <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 leading-relaxed space-y-1">
             <p className="font-semibold text-slate-800 dark:text-slate-200">
               Architecture Disclosure
             </p>
             <p>
-              Text tutoring, chat, study notes, quizzes, and Create workflows route first through Firebase AI Logic Hybrid Inference (<code className="font-mono">firebase/ai</code>). If Firebase AI Logic cloud is disabled on a Google-hosted Starter Tier project, non-local modes transparently fall back to the Express <code className="font-mono">/api/hybrid/fallback</code> Gemini endpoint (labeled <code className="font-mono">Server Cloud Fallback</code>); <code className="font-mono">On-Device Only</code> stays strictly local.
+              Text tutoring, chat, study notes, quizzes, and Create workflows route through Firebase AI Logic Hybrid Inference (<code className="font-mono">firebase/ai</code>). In <code className="font-mono">On-Device Only</code> mode, prompts execute strictly locally with zero cloud calls. When online in non-strict modes, if Firebase AI Logic cloud is disabled on a project, requests fall back to <code className="font-mono">/api/hybrid/fallback</code> (labeled <code className="font-mono">IN_CLOUD</code>).
             </p>
             <p>
-              Audio Text-to-Speech, Speech-to-Text, Live Voice, and audio pronunciation evaluation use browser Web Speech / MediaRecorder APIs and server-side Gemini audio endpoints, not on-device Gemini Nano.
+              Firebase Authentication, Firestore cloud sync, Speech-to-Text, server TTS, acoustic pronunciation scoring, and Live Voice require active internet connectivity; Firestore queues offline edits locally and syncs automatically when online returns.
             </p>
           </div>
         </div>

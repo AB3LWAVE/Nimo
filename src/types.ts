@@ -37,6 +37,7 @@ export interface HybridRuntimeStatus {
   online: boolean;
   downloadProgress: number | null;
   isDownloading: boolean;
+  isInitializing: boolean;
   deviceModelReady: boolean;
   appCheckStatus: AppCheckStatus;
   appCheckError?: string | null;
@@ -44,6 +45,13 @@ export interface HybridRuntimeStatus {
   lastInferenceSource: SdkInferenceSource | null;
   lastModelUsed: string | null;
   lastLatencyMs: number | null;
+  lastGenerationWasColdStart: boolean | null;
+  initDurationMs: number | null;
+  readyDurationMs: number | null;
+  coldStartMs: number | null;
+  warmStartMs: number | null;
+  activeRequests: number;
+  activeInferenceMode: InferenceModePreference | null;
   lastError: string | null;
 }
 
@@ -54,6 +62,24 @@ export interface HybridGenerationResult {
   modelUsed: string;
   latencyMs: number;
   modeUsed: InferenceModePreference;
+  coldStart?: boolean;
+}
+
+export interface OfflineSelfTestStep {
+  step: number;
+  label: string;
+  status: 'pass' | 'fail' | 'info' | 'blocked';
+  detail: string;
+}
+
+export interface OfflineSelfTestResult {
+  passed: boolean;
+  unsupportedReason?: string;
+  sdkInferenceSource: SdkInferenceSource | null;
+  fallbackAttempted: boolean;
+  promptLatencyMs: number | null;
+  responsePreview: string;
+  steps: OfflineSelfTestStep[];
 }
 
 export interface UserProfile {

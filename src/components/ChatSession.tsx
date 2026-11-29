@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
-  addDoc,
   collection,
   deleteDoc,
   doc,
@@ -37,8 +36,18 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { generateHybridText } from '../services/hybridAi';
+import {
+  commitFirestoreWrite,
+  db,
+  formatFirestoreFailure,
+  OperationType,
+} from '../firebase';
+import {
+  cancelHybridRequest,
+  generateHybridText,
+  isCancelledError,
+  subscribeHybridRuntimeStatus,
+} from '../services/hybridAi';
 import {
   ChatMessage,
   ChatThread,
@@ -157,11 +166,19 @@ export function ChatSession({
     lastImage?: { base64: string; mimeType: string; previewUrl: string };
   } | null>(null);
   const [ttsFallbackNotice, setTtsFallbackNotice] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
 
   const activeRecordingRef = useRef<ActiveRecording | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const activeThreadButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    return subscribeHybridRuntimeStatus((s) => setIsOnline(s.online));
+  }, []);
 
   useAutoSaveDraft(DRAFT_STORAGE_KEYS.chat, {
     input,
@@ -201,7 +218,9 @@ export function ChatSession({
       },
       (err) => {
         setThreadsLoaded(true);
-        handleFirestoreError(err, OperationType.LIST, 'chatThreads');
+        setErrorState({
+          message: formatFirestoreFailure(err, OperationType.LIST, 'chatThreads'),
+        });
       }
     );
 
@@ -230,7 +249,11 @@ export function ChatSession({
           [activeThreadId]: list.map((m) => m.content),
         }));
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, path)
+      (err) => {
+        setErrorState({
+          message: formatFirestoreFailure(err, OperationType.LIST, path),
+        });
+      }
     );
 
     return () => unsub();
@@ -295,18 +318,29 @@ export function ChatSession({
     const threadRef = doc(collection(db, 'chatThreads'));
     try {
       justCreatedThreadIdRef.current = threadRef.id;
-      await setDoc(threadRef, {
-        ownerId: user.uid,
-        title: 'New Nimo Chat',
-        modelMode: inferenceMode,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      const writeRes = await commitFirestoreWrite(
+        setDoc(threadRef, {
+          ownerId: user.uid,
+          title: 'New Nimo Chat',
+          modelMode: inferenceMode,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.CREATE,
+        `chatThreads/${threadRef.id}`,
+        (msg) => setErrorState({ message: msg })
+      );
+      if (writeRes.offlineQueued) {
+        setSyncNotice('Created thread offline — queued to sync with Firestore on reconnect.');
+      }
       setActiveThreadId(threadRef.id);
       return threadRef.id;
     } catch (err) {
       justCreatedThreadIdRef.current = null;
-      handleFirestoreError(err, OperationType.CREATE, `chatThreads/${threadRef.id}`);
+      setErrorState({
+        message: formatFirestoreFailure(err, OperationType.CREATE, `chatThreads/${threadRef.id}`),
+      });
+      return null;
     }
   };
 
@@ -317,9 +351,18 @@ export function ChatSession({
         query(collection(db, `chatThreads/${threadId}/messages`), where('ownerId', '==', user.uid))
       );
       for (const mDoc of msgsSnap.docs) {
-        await deleteDoc(mDoc.ref);
+        await commitFirestoreWrite(
+          deleteDoc(mDoc.ref),
+          OperationType.DELETE,
+          `chatThreads/${threadId}/messages/${mDoc.id}`
+        );
       }
-      await deleteDoc(doc(db, 'chatThreads', threadId));
+      await commitFirestoreWrite(
+        deleteDoc(doc(db, 'chatThreads', threadId)),
+        OperationType.DELETE,
+        `chatThreads/${threadId}`,
+        (msg) => setErrorState({ message: msg })
+      );
       if (activeThreadId === threadId) {
         setActiveThreadId(null);
       }
@@ -327,7 +370,9 @@ export function ChatSession({
         setEditingThreadId(null);
       }
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `chatThreads/${threadId}`);
+      setErrorState({
+        message: formatFirestoreFailure(err, OperationType.DELETE, `chatThreads/${threadId}`),
+      });
     }
   };
 
@@ -365,17 +410,27 @@ export function ChatSession({
 
     setSavingRename(true);
     try {
-      await updateDoc(doc(db, 'chatThreads', threadId), {
-        title: cleanTitle,
-        modelMode: validModelMode,
-        updatedAt: serverTimestamp(),
-      });
+      const writeRes = await commitFirestoreWrite(
+        updateDoc(doc(db, 'chatThreads', threadId), {
+          title: cleanTitle,
+          modelMode: validModelMode,
+          updatedAt: serverTimestamp(),
+        }),
+        OperationType.UPDATE,
+        `chatThreads/${threadId}`,
+        (msg) => setErrorState({ message: msg })
+      );
+      if (writeRes.offlineQueued) {
+        setSyncNotice('Renamed thread offline — queued to sync with Firestore on reconnect.');
+      }
       setThreads((prev) =>
         prev.map((t) => (t.id === threadId ? { ...t, title: cleanTitle } : t))
       );
       cancelEditingThread();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `chatThreads/${threadId}`);
+      setErrorState({
+        message: formatFirestoreFailure(err, OperationType.UPDATE, `chatThreads/${threadId}`),
+      });
     } finally {
       setSavingRename(false);
     }
@@ -461,6 +516,13 @@ export function ChatSession({
 
   const toggleVoiceRecording = async () => {
     setErrorState(null);
+    if (!recording && !isOnline) {
+      setErrorState({
+        message:
+          'Voice dictation (Speech-to-Text) requires an active internet connection. Type your prompt below to continue offline.',
+      });
+      return;
+    }
     if (recording && activeRecordingRef.current) {
       setRecording(false);
       setTranscribing(true);
@@ -506,17 +568,26 @@ export function ChatSession({
     if (!skipUserAppend) {
       if (user && threadId) {
         const msgPath = `chatThreads/${threadId}/messages`;
+        const userMsgRef = doc(collection(db, msgPath));
         try {
-          await addDoc(collection(db, msgPath), {
-            ownerId: user.uid,
-            threadId,
-            role: 'user',
-            content: promptText.slice(0, 25000),
-            modelUsed: 'user',
-            inferenceSource: 'user',
-            hasImage: Boolean(image),
-            createdAt: serverTimestamp(),
-          });
+          const userWrite = await commitFirestoreWrite(
+            setDoc(userMsgRef, {
+              ownerId: user.uid,
+              threadId,
+              role: 'user',
+              content: promptText.slice(0, 25000),
+              modelUsed: 'user',
+              inferenceSource: 'user',
+              hasImage: Boolean(image),
+              createdAt: serverTimestamp(),
+            }),
+            OperationType.CREATE,
+            `${msgPath}/${userMsgRef.id}`,
+            (msg) => setErrorState({ message: msg })
+          );
+          if (userWrite.offlineQueued) {
+            setSyncNotice('Offline — messages are cached locally and will sync to Firestore on reconnect.');
+          }
           const existingTitle = threads.find((t) => t.id === threadId)?.title;
           const newTitle =
             existingTitle && existingTitle !== 'New Nimo Chat'
@@ -524,14 +595,23 @@ export function ChatSession({
               : displayedMessages.length === 0
                 ? promptText.slice(0, 80) || 'Image Analysis'
                 : existingTitle || 'Nimo Chat';
-          await updateDoc(doc(db, 'chatThreads', threadId), {
-            title: newTitle.slice(0, 140),
-            modelMode: inferenceMode,
-            updatedAt: serverTimestamp(),
-          });
+          await commitFirestoreWrite(
+            updateDoc(doc(db, 'chatThreads', threadId), {
+              title: newTitle.slice(0, 140),
+              modelMode: inferenceMode,
+              updatedAt: serverTimestamp(),
+            }),
+            OperationType.UPDATE,
+            `chatThreads/${threadId}`
+          );
         } catch (err) {
           setSending(false);
-          handleFirestoreError(err, OperationType.WRITE, msgPath);
+          setErrorState({
+            message: formatFirestoreFailure(err, OperationType.WRITE, msgPath),
+            lastPrompt: promptText,
+            lastImage: image || undefined,
+          });
+          return;
         }
       } else {
         setGuestMessages((prev) => [
@@ -552,8 +632,7 @@ export function ChatSession({
       }
     }
 
-    const effectiveMode: InferenceModePreference =
-      image && inferenceMode === 'only_on_device' ? 'only_on_device' : inferenceMode;
+    const effectiveMode: InferenceModePreference = inferenceMode;
 
     try {
       const result = await generateHybridText({
@@ -573,30 +652,45 @@ export function ChatSession({
 
       if (user && threadId) {
         const msgPath = `chatThreads/${threadId}/messages`;
+        const replyRef = doc(collection(db, msgPath));
         try {
-          await addDoc(collection(db, msgPath), {
-            ownerId: user.uid,
-            threadId,
-            role: 'assistant',
-            content: replyText,
-            modelUsed: usedModel,
-            inferenceSource: source,
-            latencyMs: result.latencyMs,
-            hasImage: false,
-            createdAt: serverTimestamp(),
-          });
+          const replyWrite = await commitFirestoreWrite(
+            setDoc(replyRef, {
+              ownerId: user.uid,
+              threadId,
+              role: 'assistant',
+              content: replyText,
+              modelUsed: usedModel,
+              inferenceSource: source,
+              latencyMs: result.latencyMs,
+              hasImage: false,
+              createdAt: serverTimestamp(),
+            }),
+            OperationType.CREATE,
+            `${msgPath}/${replyRef.id}`,
+            (msg) => setErrorState({ message: msg })
+          );
+          if (replyWrite.offlineQueued) {
+            setSyncNotice('Offline — messages are cached locally and will sync to Firestore on reconnect.');
+          }
           const currentTitle = threads.find((t) => t.id === threadId)?.title;
-          await updateDoc(doc(db, 'chatThreads', threadId), {
-            title: (
-              currentTitle && currentTitle !== 'New Nimo Chat'
-                ? currentTitle
-                : promptText.slice(0, 80) || 'Nimo Chat'
-            ).slice(0, 140),
-            modelMode: inferenceMode,
-            updatedAt: serverTimestamp(),
-          });
+          await commitFirestoreWrite(
+            updateDoc(doc(db, 'chatThreads', threadId), {
+              title: (
+                currentTitle && currentTitle !== 'New Nimo Chat'
+                  ? currentTitle
+                  : promptText.slice(0, 80) || 'Nimo Chat'
+              ).slice(0, 140),
+              modelMode: inferenceMode,
+              updatedAt: serverTimestamp(),
+            }),
+            OperationType.UPDATE,
+            `chatThreads/${threadId}`
+          );
         } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, msgPath);
+          setErrorState({
+            message: formatFirestoreFailure(err, OperationType.CREATE, msgPath),
+          });
         }
       } else {
         setGuestMessages((prev) => [
@@ -616,11 +710,15 @@ export function ChatSession({
         ]);
       }
     } catch (err) {
-      setErrorState({
-        message: err instanceof Error ? err.message : 'Unable to generate response.',
-        lastPrompt: promptText,
-        lastImage: image || undefined,
-      });
+      if (isCancelledError(err)) {
+        setTtsFallbackNotice('Inference cancelled.');
+      } else {
+        setErrorState({
+          message: err instanceof Error ? err.message : 'Unable to generate response.',
+          lastPrompt: promptText,
+          lastImage: image || undefined,
+        });
+      }
     } finally {
       setSending(false);
     }
@@ -699,6 +797,22 @@ export function ChatSession({
       return;
     }
     setSpeakingMessageId(msg.id);
+    if (!isOnline) {
+      setTtsFallbackNotice(
+        'Cloud Gemini TTS requires internet access. Playing browser speech synthesis if available.'
+      );
+      try {
+        playBrowserSpeechFallback({
+          text: msg.content.slice(0, 600),
+          language: 'English',
+          speed: ttsSpeed,
+          onEnd: () => setSpeakingMessageId(null),
+        });
+      } catch {
+        setSpeakingMessageId(null);
+      }
+      return;
+    }
     try {
       await playGeminiTTS({
         text: msg.content,
@@ -1162,10 +1276,12 @@ export function ChatSession({
             <button
               type="button"
               onClick={() => setLiveOpen(true)}
-              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg border border-orange-200 dark:border-orange-800/80 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-amber-300 hover:bg-orange-100 dark:hover:bg-orange-900/50 transition-colors whitespace-nowrap shrink-0"
+              disabled={!isOnline}
+              title={!isOnline ? 'Live Voice requires an internet connection' : 'Start real-time voice session'}
+              className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg border border-orange-200 dark:border-orange-800/80 bg-orange-50 dark:bg-orange-950/40 text-orange-700 dark:text-amber-300 hover:bg-orange-100 dark:hover:bg-orange-900/50 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
             >
               <PhoneCall className="w-3.5 h-3.5" />
-              Live Voice
+              {isOnline ? 'Live Voice' : 'Live Voice (Online Only)'}
             </button>
           </div>
         </div>
@@ -1312,10 +1428,24 @@ export function ChatSession({
             )}
 
             {sending && (
-              <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400">
-                <Loader2 className="w-4 h-4 animate-spin text-orange-600 dark:text-amber-400" />
-                <span>Nimo is running hybrid inference...</span>
+              <div className="flex flex-wrap items-center gap-3 text-sm text-slate-500 dark:text-slate-400">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-orange-600 dark:text-amber-400" />
+                  <span>Nimo is running hybrid inference...</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => cancelHybridRequest('chat-send')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <Square className="w-3 h-3" />
+                  Cancel
+                </button>
               </div>
+            )}
+
+            {syncNotice && (
+              <p className="text-xs text-amber-700 dark:text-amber-300">{syncNotice}</p>
             )}
 
             {errorState && (
@@ -1474,14 +1604,25 @@ export function ChatSession({
                   <span className="hidden sm:inline text-[11px] text-slate-400 dark:text-slate-500 select-none">
                     Enter to send · Shift+Enter newline
                   </span>
-                  <button
-                    type="submit"
-                    disabled={sending || (!input.trim() && !attachedImage)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>Send</span>
-                  </button>
+                  {sending ? (
+                    <button
+                      type="button"
+                      onClick={() => cancelHybridRequest('chat-send')}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                      <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={!input.trim() && !attachedImage}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </form>

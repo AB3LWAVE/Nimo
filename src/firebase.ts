@@ -22,6 +22,9 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   query,
   where,
 } from 'firebase/firestore';
@@ -256,7 +259,24 @@ export const appCheckStatus: AppCheckStatus = detectedAppCheckStatus;
 export const ai = getAI(app, {
   backend: new GoogleAIBackend(),
 });
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = (() => {
+  try {
+    if (typeof window !== 'undefined') {
+      return initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    }
+  } catch (err) {
+    console.warn('[Nimo] Falling back to default Firestore cache:', err);
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+})();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -287,12 +307,12 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+export function buildFirestoreErrorInfo(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
+): FirestoreErrorInfo {
+  return {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
@@ -309,8 +329,84 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+}
+
+export function formatFirestoreFailure(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): string {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  const raw = errInfo.error.toLowerCase();
+  if (raw.includes('offline') || raw.includes('unavailable')) {
+    return 'Working offline — changes are cached locally and will sync to Firestore when you reconnect.';
+  }
+  if (raw.includes('unauthenticated') || raw.includes('token') || raw.includes('expired')) {
+    return 'Your sign-in session expired. Please sign in again to sync your Firestore data.';
+  }
+  if (raw.includes('permission') || raw.includes('insufficient')) {
+    return 'Permission denied while accessing Firestore. Verify your verified Google sign-in and App Check configuration.';
+  }
+  return errInfo.error || 'Unable to sync with Firestore right now.';
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo = buildFirestoreErrorInfo(error, operationType, path);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
+}
+
+/**
+ * Resolves promptly when offline because Firestore persistentLocalCache queues
+ * mutations in IndexedDB and awaits server ACK only once connectivity returns.
+ * Attaches a safe catch handler so deferred permission/sync failures never
+ * trigger unhandled promise rejections.
+ */
+export async function commitFirestoreWrite(
+  writePromise: Promise<unknown>,
+  operationType: OperationType,
+  path: string | null,
+  onAsyncError?: (message: string) => void
+): Promise<{ synced: boolean; offlineQueued: boolean }> {
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  let settled = false;
+
+  const monitored = writePromise.then(
+    () => {
+      settled = true;
+      return { synced: true, offlineQueued: false };
+    },
+    (err) => {
+      settled = true;
+      const msg = formatFirestoreFailure(err, operationType, path);
+      onAsyncError?.(msg);
+      throw new Error(msg);
+    }
+  );
+
+  if (!isOnline) {
+    // Allow immediate synchronous/microtask rule validation failures to surface,
+    // otherwise resolve with offlineQueued so offline UX stays responsive.
+    const offlineFallback = new Promise<{ synced: boolean; offlineQueued: boolean }>(
+      (resolve) => {
+        setTimeout(() => {
+          if (!settled) {
+            resolve({ synced: false, offlineQueued: true });
+          }
+        }, 120);
+      }
+    );
+    // Prevent unhandled rejection if the queued promise later rejects upon reconnect.
+    monitored.catch(() => {});
+    return Promise.race([monitored, offlineFallback]);
+  }
+
+  return monitored;
 }
 
 export async function deleteAllUserData(
@@ -391,12 +487,18 @@ export async function deleteAllUserData(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (
+      error instanceof Error &&
+      (error.message.includes('the client is offline') ||
+        error.message.includes('unavailable'))
+    ) {
       return false;
     }
     return true;
@@ -405,4 +507,7 @@ export async function testConnection(): Promise<boolean> {
 
 if (typeof window !== 'undefined') {
   void testConnection();
+  window.addEventListener('online', () => {
+    void testConnection();
+  });
 }

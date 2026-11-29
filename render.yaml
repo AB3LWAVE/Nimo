@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: nimo-ai
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: VITE_RECAPTCHA_SITE_KEY
+        sync: false
+      - key: VITE_RECAPTCHA_ENTERPRISE_KEY
+        sync: false
+      - key: VITE_HYBRID_CLOUD_MODEL
+        value: gemini-3.5-flash-lite

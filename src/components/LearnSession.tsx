@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
-  addDoc,
   collection,
   deleteDoc,
   doc,
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
 } from 'firebase/firestore';
@@ -42,8 +42,19 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../firebase';
-import { generateHybridJson, generateHybridText } from '../services/hybridAi';
+import {
+  commitFirestoreWrite,
+  db,
+  formatFirestoreFailure,
+  OperationType,
+} from '../firebase';
+import {
+  cancelHybridRequest,
+  generateHybridJson,
+  generateHybridText,
+  isCancelledError,
+  subscribeHybridRuntimeStatus,
+} from '../services/hybridAi';
 import {
   GeneratedQuiz,
   HybridInferenceSource,
@@ -214,6 +225,13 @@ export function LearnSession({
   } | null>(null);
   const [playingAudioKey, setPlayingAudioKey] = useState<string | null>(null);
   const [liveTutorOpen, setLiveTutorOpen] = useState(false);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    return subscribeHybridRuntimeStatus((s) => setIsOnline(s.online));
+  }, []);
 
   // Speaking & Conversation + Pronunciation Drill
   const [convHistory, setConvHistory] = useState<
@@ -419,7 +437,7 @@ export function LearnSession({
       },
       (err) => {
         setLearnLoadedFlags((prev) => ({ ...prev, vocab: true }));
-        handleFirestoreError(err, OperationType.LIST, 'vocabItems');
+        setAudioStatusMsg(formatFirestoreFailure(err, OperationType.LIST, 'vocabItems'));
       }
     );
 
@@ -434,7 +452,7 @@ export function LearnSession({
       },
       (err) => {
         setLearnLoadedFlags((prev) => ({ ...prev, notes: true }));
-        handleFirestoreError(err, OperationType.LIST, 'studyNotes');
+        setNotesError(formatFirestoreFailure(err, OperationType.LIST, 'studyNotes'));
       }
     );
 
@@ -449,7 +467,7 @@ export function LearnSession({
       },
       (err) => {
         setLearnLoadedFlags((prev) => ({ ...prev, quizzes: true }));
-        handleFirestoreError(err, OperationType.LIST, 'quizAttempts');
+        setNotesError(formatFirestoreFailure(err, OperationType.LIST, 'quizAttempts'));
       }
     );
 
@@ -478,6 +496,23 @@ export function LearnSession({
     }
 
     setPlayingAudioKey(key);
+    if (!isOnline) {
+      setAudioStatusMsg(
+        'Cloud Gemini TTS requires internet access. Playing browser speech synthesis if supported.'
+      );
+      try {
+        playBrowserSpeechFallback({
+          text,
+          language: lang,
+          speed: playbackSpeed,
+          onEnd: () => setPlayingAudioKey(null),
+        });
+      } catch {
+        setPlayingAudioKey(null);
+      }
+      return;
+    }
+
     try {
       await playGeminiTTS({
         text,
@@ -558,7 +593,9 @@ Return ONLY valid JSON with exact keys:
 
       void handlePlayAudio(assistantId, combinedReply, activeLanguage);
     } catch (err) {
-      setAudioStatusMsg(err instanceof Error ? err.message : 'Conversation error.');
+      if (!isCancelledError(err)) {
+        setAudioStatusMsg(err instanceof Error ? err.message : 'Conversation error.');
+      }
     } finally {
       setConvLoading(false);
     }
@@ -566,6 +603,12 @@ Return ONLY valid JSON with exact keys:
 
   const toggleConversationMic = async () => {
     setAudioStatusMsg(null);
+    if (!convRecording && !isOnline) {
+      setAudioStatusMsg(
+        'Voice dictation (Speech-to-Text) requires internet access. Type your response below to practice offline.'
+      );
+      return;
+    }
     if (convRecording && activeRecordingRef.current) {
       setConvRecording(false);
       setConvLoading(true);
@@ -610,6 +653,12 @@ Return ONLY valid JSON with exact keys:
     transcript: string,
     fallbackToStandard = false
   ) => {
+    if (!isOnline) {
+      setAudioStatusMsg(
+        'Acoustic pronunciation evaluation requires internet access. Typed conversation, vocabulary decks, and quizzes remain available offline.'
+      );
+      return;
+    }
     setDrillLoading(true);
     setDrillBillingRetry(false);
     setAudioStatusMsg(null);
@@ -645,6 +694,12 @@ Return ONLY valid JSON with exact keys:
 
   const toggleDrillMic = async () => {
     setAudioStatusMsg(null);
+    if (!drillRecording && !isOnline) {
+      setAudioStatusMsg(
+        'Speech-to-Text & acoustic pronunciation coaching require internet access. Reconnect to score spoken audio.'
+      );
+      return;
+    }
     if (drillRecording && activeRecordingRef.current) {
       setDrillRecording(false);
       setDrillLoading(true);
@@ -716,18 +771,24 @@ Return ONLY a valid JSON array of 6 objects with exact keys:
       if (user) {
         justCreatedLearnRef.current = true;
         for (const item of items) {
-          await addDoc(collection(db, 'vocabItems'), {
-            ownerId: user.uid,
-            language: activeLanguage.slice(0, 60),
-            level,
-            term: item.term.slice(0, 160),
-            translation: item.translation.slice(0, 200),
-            phonetic: (item.phonetic || '').slice(0, 200),
-            exampleSentence: (item.exampleSentence || '').slice(0, 400),
-            exampleTranslation: (item.exampleTranslation || '').slice(0, 400),
-            mastered: false,
-            createdAt: serverTimestamp(),
-          });
+          const vocabRef = doc(collection(db, 'vocabItems'));
+          await commitFirestoreWrite(
+            setDoc(vocabRef, {
+              ownerId: user.uid,
+              language: activeLanguage.slice(0, 60),
+              level,
+              term: item.term.slice(0, 160),
+              translation: item.translation.slice(0, 200),
+              phonetic: (item.phonetic || '').slice(0, 200),
+              exampleSentence: (item.exampleSentence || '').slice(0, 400),
+              exampleTranslation: (item.exampleTranslation || '').slice(0, 400),
+              mastered: false,
+              createdAt: serverTimestamp(),
+            }),
+            OperationType.CREATE,
+            `vocabItems/${vocabRef.id}`,
+            (msg) => setAudioStatusMsg(msg)
+          );
         }
       } else {
         setGuestVocab((prev) => [
@@ -747,16 +808,11 @@ Return ONLY a valid JSON array of 6 objects with exact keys:
         ]);
       }
     } catch (err) {
-      if (
-        user &&
-        err instanceof Error &&
-        err.message.includes('Missing or insufficient permissions')
-      ) {
-        handleFirestoreError(err, OperationType.CREATE, 'vocabItems');
+      if (!isCancelledError(err)) {
+        setAudioStatusMsg(
+          err instanceof Error ? err.message : 'Vocabulary generation failed.'
+        );
       }
-      setAudioStatusMsg(
-        err instanceof Error ? err.message : 'Vocabulary generation failed.'
-      );
     } finally {
       setVocabGenerating(false);
     }
@@ -770,9 +826,14 @@ Return ONLY a valid JSON array of 6 objects with exact keys:
       return;
     }
     try {
-      await updateDoc(doc(db, 'vocabItems', item.id), { mastered: !item.mastered });
+      await commitFirestoreWrite(
+        updateDoc(doc(db, 'vocabItems', item.id), { mastered: !item.mastered }),
+        OperationType.UPDATE,
+        `vocabItems/${item.id}`,
+        (msg) => setAudioStatusMsg(msg)
+      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `vocabItems/${item.id}`);
+      setAudioStatusMsg(formatFirestoreFailure(err, OperationType.UPDATE, `vocabItems/${item.id}`));
     }
   };
 
@@ -782,9 +843,14 @@ Return ONLY a valid JSON array of 6 objects with exact keys:
       return;
     }
     try {
-      await deleteDoc(doc(db, 'vocabItems', id));
+      await commitFirestoreWrite(
+        deleteDoc(doc(db, 'vocabItems', id)),
+        OperationType.DELETE,
+        `vocabItems/${id}`,
+        (msg) => setAudioStatusMsg(msg)
+      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `vocabItems/${id}`);
+      setAudioStatusMsg(formatFirestoreFailure(err, OperationType.DELETE, `vocabItems/${id}`));
     }
   };
 
@@ -830,9 +896,11 @@ Include exactly 3 questions with 4 options each.`;
         latencyMs: meta.latencyMs,
       });
     } catch (err) {
-      setAudioStatusMsg(
-        err instanceof Error ? err.message : 'Listening exercise generation failed.'
-      );
+      if (!isCancelledError(err)) {
+        setAudioStatusMsg(
+          err instanceof Error ? err.message : 'Listening exercise generation failed.'
+        );
+      }
     } finally {
       setListeningLoading(false);
     }
@@ -873,25 +941,33 @@ Include exactly 3 questions with 4 options each.`;
       if (user && summaryMarkdown) {
         try {
           justCreatedLearnRef.current = true;
-          const noteRef = await addDoc(collection(db, 'studyNotes'), {
-            ownerId: user.uid,
-            subject: subject.slice(0, 80),
-            title,
-            summaryMarkdown,
-            createdAt: serverTimestamp(),
-          });
+          const noteRef = doc(collection(db, 'studyNotes'));
+          await commitFirestoreWrite(
+            setDoc(noteRef, {
+              ownerId: user.uid,
+              subject: subject.slice(0, 80),
+              title,
+              summaryMarkdown,
+              createdAt: serverTimestamp(),
+            }),
+            OperationType.CREATE,
+            `studyNotes/${noteRef.id}`,
+            (msg) => setNotesError(msg)
+          );
           setActiveNoteId(noteRef.id);
         } catch (err) {
           justCreatedLearnRef.current = false;
-          handleFirestoreError(err, OperationType.CREATE, 'studyNotes');
+          setNotesError(formatFirestoreFailure(err, OperationType.CREATE, 'studyNotes'));
         }
       } else {
         setActiveNoteId(null);
       }
     } catch (err) {
-      setNotesError(
-        err instanceof Error ? err.message : 'Failed to generate study material.'
-      );
+      if (!isCancelledError(err)) {
+        setNotesError(
+          err instanceof Error ? err.message : 'Failed to generate study material.'
+        );
+      }
     } finally {
       setNotesLoading(false);
     }
@@ -929,9 +1005,11 @@ Include exactly 3 questions with 4 options each.`;
           : prev
       );
     } catch (err) {
-      setNotesError(
-        err instanceof Error ? err.message : 'Unable to answer follow-up question.'
-      );
+      if (!isCancelledError(err)) {
+        setNotesError(
+          err instanceof Error ? err.message : 'Unable to answer follow-up question.'
+        );
+      }
     } finally {
       setNoteFollowUpLoading(false);
     }
@@ -1137,7 +1215,9 @@ Include exactly 3 questions with 4 options each.`;
         latencyMs: meta.latencyMs,
       });
     } catch (err) {
-      setNotesError(err instanceof Error ? err.message : 'Quiz generation error.');
+      if (!isCancelledError(err)) {
+        setNotesError(err instanceof Error ? err.message : 'Quiz generation error.');
+      }
     } finally {
       setQuizLoading(false);
     }
@@ -1286,9 +1366,14 @@ Include exactly 3 questions with 4 options each.`;
   const deleteQuizAttempt = async (att: QuizAttempt) => {
     if (user) {
       try {
-        await deleteDoc(doc(db, 'quizAttempts', att.id));
+        await commitFirestoreWrite(
+          deleteDoc(doc(db, 'quizAttempts', att.id)),
+          OperationType.DELETE,
+          `quizAttempts/${att.id}`,
+          (msg) => setNotesError(msg)
+        );
       } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, `quizAttempts/${att.id}`);
+        setNotesError(formatFirestoreFailure(err, OperationType.DELETE, `quizAttempts/${att.id}`));
         return;
       }
     } else {
@@ -1369,11 +1454,17 @@ Include exactly 3 questions with 4 options each.`;
             payload.shortGrades = cleanShortGrades;
           }
           justCreatedLearnRef.current = true;
-          const ref = await addDoc(collection(db, 'quizAttempts'), payload);
-          setActiveAttemptId(ref.id);
+          const attemptRef = doc(collection(db, 'quizAttempts'));
+          await commitFirestoreWrite(
+            setDoc(attemptRef, payload),
+            OperationType.CREATE,
+            `quizAttempts/${attemptRef.id}`,
+            (msg) => setNotesError(msg)
+          );
+          setActiveAttemptId(attemptRef.id);
         } catch (err) {
           justCreatedLearnRef.current = false;
-          handleFirestoreError(err, OperationType.CREATE, 'quizAttempts');
+          setNotesError(formatFirestoreFailure(err, OperationType.CREATE, 'quizAttempts'));
         }
       } else if (quizQuestions.length > 0) {
         const guestAttempt: QuizAttempt = {
@@ -1394,7 +1485,9 @@ Include exactly 3 questions with 4 options each.`;
         setActiveAttemptId(guestAttempt.id);
       }
     } catch (err) {
-      setNotesError(err instanceof Error ? err.message : 'Unable to finish quiz grading.');
+      if (!isCancelledError(err)) {
+        setNotesError(err instanceof Error ? err.message : 'Unable to finish quiz grading.');
+      }
     } finally {
       setQuizLoading(false);
     }
@@ -1580,7 +1673,12 @@ Include exactly 3 questions with 4 options each.`;
       if (kind === 'quiz') {
         const safeTopic = trimmed.slice(0, 140);
         if (user) {
-          await updateDoc(doc(db, 'quizAttempts', id), { topic: safeTopic });
+          await commitFirestoreWrite(
+            updateDoc(doc(db, 'quizAttempts', id), { topic: safeTopic }),
+            OperationType.UPDATE,
+            `quizAttempts/${id}`,
+            (msg) => setNotesError(msg)
+          );
         } else {
           setGuestQuizAttempts((prev) =>
             prev.map((att) => (att.id === id ? { ...att, topic: safeTopic } : att))
@@ -1592,7 +1690,12 @@ Include exactly 3 questions with 4 options each.`;
       } else if (kind === 'note') {
         const safeTitle = trimmed.slice(0, 160);
         if (user) {
-          await updateDoc(doc(db, 'studyNotes', id), { title: safeTitle });
+          await commitFirestoreWrite(
+            updateDoc(doc(db, 'studyNotes', id), { title: safeTitle }),
+            OperationType.UPDATE,
+            `studyNotes/${id}`,
+            (msg) => setNotesError(msg)
+          );
         }
         if (activeNoteId === id) {
           setActiveNote((prev) => (prev ? { ...prev, title: safeTitle } : prev));
@@ -1600,7 +1703,12 @@ Include exactly 3 questions with 4 options each.`;
       } else if (kind === 'vocab') {
         const safeTerm = trimmed.slice(0, 160);
         if (user) {
-          await updateDoc(doc(db, 'vocabItems', id), { term: safeTerm });
+          await commitFirestoreWrite(
+            updateDoc(doc(db, 'vocabItems', id), { term: safeTerm }),
+            OperationType.UPDATE,
+            `vocabItems/${id}`,
+            (msg) => setAudioStatusMsg(msg)
+          );
         } else {
           setGuestVocab((prev) =>
             prev.map((v) => (v.id === id ? { ...v, term: safeTerm } : v))
@@ -1612,7 +1720,7 @@ Include exactly 3 questions with 4 options each.`;
     } catch (err) {
       const collectionName =
         kind === 'quiz' ? 'quizAttempts' : kind === 'note' ? 'studyNotes' : 'vocabItems';
-      handleFirestoreError(err, OperationType.UPDATE, `${collectionName}/${id}`);
+      setNotesError(formatFirestoreFailure(err, OperationType.UPDATE, `${collectionName}/${id}`));
     } finally {
       setSavingLearnRename(false);
     }
@@ -1641,7 +1749,7 @@ Include exactly 3 questions with 4 options each.`;
           <div className="flex items-center gap-2">
             <History className="w-4 h-4 text-orange-600 dark:text-amber-400" />
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-              Chat History
+              Learn History
             </span>
           </div>
           <div className="flex items-center gap-1">
@@ -2011,13 +2119,20 @@ Include exactly 3 questions with 4 options each.`;
                               type="button"
                               onClick={async () => {
                                 try {
-                                  await deleteDoc(doc(db, 'studyNotes', note.id));
+                                  await commitFirestoreWrite(
+                                    deleteDoc(doc(db, 'studyNotes', note.id)),
+                                    OperationType.DELETE,
+                                    `studyNotes/${note.id}`,
+                                    (msg) => setNotesError(msg)
+                                  );
                                   if (activeNoteId === note.id) setActiveNoteId(null);
                                 } catch (err) {
-                                  handleFirestoreError(
-                                    err,
-                                    OperationType.DELETE,
-                                    `studyNotes/${note.id}`
+                                  setNotesError(
+                                    formatFirestoreFailure(
+                                      err,
+                                      OperationType.DELETE,
+                                      `studyNotes/${note.id}`
+                                    )
                                   );
                                 }
                               }}
@@ -2343,10 +2458,16 @@ Include exactly 3 questions with 4 options each.`;
                       <button
                         type="button"
                         onClick={() => setLiveTutorOpen(true)}
-                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-orange-600 hover:bg-orange-500 text-white transition-colors whitespace-nowrap"
+                        disabled={!isOnline}
+                        title={
+                          !isOnline
+                            ? 'Live Voice Tutor requires an internet connection'
+                            : 'Open real-time voice tutor'
+                        }
+                        className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap"
                       >
                         <PhoneCall className="w-4 h-4" />
-                        Live Voice Tutor
+                        {isOnline ? 'Live Voice Tutor' : 'Live Voice (Online Only)'}
                       </button>
                     </div>
                   </div>
@@ -2501,9 +2622,17 @@ Include exactly 3 questions with 4 options each.`;
                           ))
                         )}
                         {convLoading && (
-                          <div className="flex items-center gap-2 text-xs text-slate-500">
+                          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500">
                             <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600 dark:text-amber-400" />
                             <span>Nimo is responding...</span>
+                            <button
+                              type="button"
+                              onClick={() => cancelHybridRequest('learn-lang-conv')}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              <Square className="w-2.5 h-2.5" />
+                              Cancel
+                            </button>
                           </div>
                         )}
                       </div>
@@ -3534,18 +3663,25 @@ Include exactly 3 questions with 4 options each.`;
                             placeholder="Ask a follow-up question about these notes..."
                             className="flex-1 px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
                           />
-                          <button
-                            type="submit"
-                            disabled={noteFollowUpLoading || !noteFollowUpInput.trim()}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white whitespace-nowrap"
-                          >
-                            {noteFollowUpLoading ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
+                          {noteFollowUpLoading ? (
+                            <button
+                              type="button"
+                              onClick={() => cancelHybridRequest('learn-study-followup')}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 whitespace-nowrap"
+                            >
+                              <Square className="w-3.5 h-3.5" />
+                              Cancel
+                            </button>
+                          ) : (
+                            <button
+                              type="submit"
+                              disabled={!noteFollowUpInput.trim()}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white whitespace-nowrap"
+                            >
                               <Send className="w-3.5 h-3.5" />
-                            )}
-                            Ask Follow-up
-                          </button>
+                              Ask Follow-up
+                            </button>
+                          )}
                         </form>
                       </div>
                     )}
@@ -3618,14 +3754,25 @@ Include exactly 3 questions with 4 options each.`;
                       <span className="hidden sm:inline">{convRecording ? 'Stop & Send' : 'Speak'}</span>
                     </button>
 
-                    <button
-                      type="submit"
-                      disabled={convLoading || !convInput.trim()}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Send</span>
-                    </button>
+                    {convLoading ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelHybridRequest('learn-lang-conv')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={!convInput.trim()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>Send</span>
+                      </button>
+                    )}
                   </div>
                 </form>
               )}
@@ -3650,14 +3797,23 @@ Include exactly 3 questions with 4 options each.`;
                   />
 
                   <div className="flex items-center justify-end gap-2 pt-1">
-                    <button
-                      type="submit"
-                      disabled={vocabGenerating}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                    >
-                      {vocabGenerating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      Generate {activeLanguage} Lesson
-                    </button>
+                    {vocabGenerating ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelHybridRequest('learn-vocab')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
+                        Generate {activeLanguage} Lesson
+                      </button>
+                    )}
                   </div>
                 </form>
               )}
@@ -3682,18 +3838,24 @@ Include exactly 3 questions with 4 options each.`;
                   />
 
                   <div className="flex items-center justify-end gap-2 pt-1">
-                    <button
-                      type="submit"
-                      disabled={listeningLoading}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                    >
-                      {listeningLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
+                    {listeningLoading ? (
+                      <button
+                        type="button"
+                        onClick={() => cancelHybridRequest('learn-listening')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                      >
                         <Headphones className="w-3.5 h-3.5" />
-                      )}
-                      New Listening Exercise
-                    </button>
+                        New Listening Exercise
+                      </button>
+                    )}
                   </div>
                 </form>
               )}
@@ -3870,14 +4032,24 @@ Include exactly 3 questions with 4 options each.`;
                         </button>
                       </div>
 
-                      <button
-                        type="submit"
-                        disabled={quizLoading || (!quizTopic.trim() && quizFiles.length === 0)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                      >
-                        {quizLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        Generate Quiz
-                      </button>
+                      {quizLoading ? (
+                        <button
+                          type="button"
+                          onClick={() => cancelHybridRequest('learn-quiz-gen')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                          <span>Cancel</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="submit"
+                          disabled={!quizTopic.trim() && quizFiles.length === 0}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                        >
+                          Generate Quiz
+                        </button>
+                      )}
                     </div>
                   </form>
                 </>
@@ -3927,26 +4099,35 @@ Include exactly 3 questions with 4 options each.`;
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => void runStudyAction('explain_step_by_step')}
-                        disabled={notesLoading || !studyTopic.trim()}
-                        className="px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        Step-by-Step
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={notesLoading || !studyTopic.trim()}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
-                      >
-                        {notesLoading ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <BookOpen className="w-3.5 h-3.5" />
-                        )}
-                        Study Notes
-                      </button>
+                      {notesLoading ? (
+                        <button
+                          type="button"
+                          onClick={() => cancelHybridRequest('learn-study')}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Square className="w-3.5 h-3.5" />
+                          <span>Cancel</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void runStudyAction('explain_step_by_step')}
+                            disabled={!studyTopic.trim()}
+                            className="px-3 py-1.5 text-xs font-medium rounded-xl border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Step-by-Step
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={!studyTopic.trim()}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs sm:text-sm font-medium rounded-xl bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            Study Notes
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                 </form>
