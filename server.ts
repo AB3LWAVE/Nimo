@@ -413,6 +413,7 @@ export async function createServerApp(options: CreateServerAppOptions = {}) {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      status: 'healthy',
       assistant: 'Nimo',
       serverAudioConfigured: hasConfiguredServerGeminiKey(),
     });

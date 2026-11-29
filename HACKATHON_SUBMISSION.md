@@ -91,5 +91,5 @@ Learners, students, and builders switch constantly between fragmented AI chat to
 | Firebase Services Integration | Implemented & Provisioned | Firebase Auth (Google), Cloud Firestore (`ai-studio-8ae82617-89b0-435d-82c5-b913ca2816fd`), App Check (`src/firebase.ts`), Hosting config (`firebase.json`) |
 | Hardened Security Rules | Implemented, Linted & Deployed | `firestore.rules` verified with `eslint` + `@firebase/eslint-plugin-security-rules` and deployed via `DeployRules` |
 | Open-Source License | Included | `LICENSE` (Apache-2.0) |
-| Publicly Accessible Live App / Repo + 3-min Demo Video | Ready for Final Submission | Deploy static hosting with `firebase deploy --only hosting` and record the 3-minute script in Section B |
+| Publicly Accessible Live App / Repo + 3-min Demo Video | Ready for Final Submission | Deploy full-stack Node + Express + WebSocket app via Render (`render.yaml`) + ensure `firestore.rules` is deployed, then record the 3-minute script in Section B |
 | Automated Tests & Build Checks | Included | `tests/*.test.ts`, `npm run lint`, `npm run rules:lint`, `npm run build` |

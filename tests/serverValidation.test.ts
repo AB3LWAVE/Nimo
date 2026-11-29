@@ -170,3 +170,43 @@ test('server enforces per-IP rate limiting on /api/* while keeping /api/health a
     await srv.close();
   }
 });
+
+test('server upgrades /ws/live WebSocket connections cleanly and returns structured error when GEMINI_API_KEY is unset', async () => {
+  const { WebSocket } = await import('ws');
+  const prevKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+
+  const srv = await startEphemeralServer();
+  try {
+    const wsUrl = srv.baseUrl.replace('http://', 'ws://') + '/ws/live?mode=chat';
+    const messagePromise = new Promise<{ error?: string }>((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error('WebSocket test timed out'));
+      }, 4000);
+
+      ws.on('message', (data) => {
+        clearTimeout(timer);
+        try {
+          resolve(JSON.parse(data.toString()) as { error?: string });
+        } catch (err) {
+          reject(err);
+        }
+      });
+
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    const payload = await messagePromise;
+    assert.match(payload.error || '', /Gemini API key is missing|Settings > Secrets/i);
+  } finally {
+    if (prevKey !== undefined) {
+      process.env.GEMINI_API_KEY = prevKey;
+    }
+    await srv.close();
+  }
+});
