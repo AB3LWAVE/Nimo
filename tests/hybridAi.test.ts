@@ -59,7 +59,7 @@ test('mapAiError distinguishes API_NOT_ENABLED, 403 App Check, and 429 quota err
   );
   assert.equal(debugExchangeErr.code, 'app_check_or_403');
   assert.match(debugExchangeErr.message, /Manage debug tokens/i);
-  assert.match(debugExchangeErr.message, /1:347676576464:web:96a145247bc2fdbab0acd5/);
+  assert.match(debugExchangeErr.message, /1:347676576464:web:7b9ba1314261e8b2b0acd5/);
 
   const quotaErr = mapAiError(new Error('429 RESOURCE_EXHAUSTED'), 'only_in_cloud', true);
   assert.equal(quotaErr.code, 'quota_429');

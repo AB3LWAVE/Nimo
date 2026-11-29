@@ -7,6 +7,7 @@ import {
   type Content,
   type Part,
 } from 'firebase/ai';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { ai, appCheckStatus, getAppCheckError, subscribeAppCheckError } from '../firebase';
 import type {
   HybridGenerationResult,
@@ -139,8 +140,8 @@ export function mapAiError(
       lower.includes('initial-throttle');
     return {
       message: isDebugExchange
-        ? `Firebase App Check :exchangeDebugToken returned 403 (${detail}). Check Google Cloud API key restrictions, Firebase App Check API permissions, and Manage debug tokens for web app 1:347676576464:web:96a145247bc2fdbab0acd5.`
-        : `Request blocked by Firebase App Check or project permissions (${detail}). Configure VITE_RECAPTCHA_SITE_KEY or register your local App Check debug token under Manage debug tokens for web app 1:347676576464:web:96a145247bc2fdbab0acd5 in Firebase Console (and check Google Cloud API key / Firebase App Check API permissions).`,
+        ? `Firebase App Check :exchangeDebugToken returned 403 (${detail}). Check Google Cloud API key restrictions, Firebase App Check API permissions, and Manage debug tokens for web app ${firebaseConfig.appId}.`
+        : `Request blocked by Firebase App Check or project permissions (${detail}). Configure VITE_RECAPTCHA_SITE_KEY or register your local App Check debug token under Manage debug tokens for web app ${firebaseConfig.appId} in Firebase Console (and check Google Cloud API key / Firebase App Check API permissions).`,
       retryable: false,
       code: 'app_check_or_403',
     };
